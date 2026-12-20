@@ -1,0 +1,714 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+// --- Helper Builders for Backend Wire Test Frames ---
+
+fun MakeBackendFrame(tag: U8, body: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	out.Push(tag)
+	PushI32BE(out, (body.Len() + 4) as I32)
+	PushBytes(out, body)
+	out
+}
+
+fun MakeAuthOkFrame() -> List[U8] {
+	let body: List[U8] = []
+	PushI32BE(body, 0 as I32)
+	MakeBackendFrame(b'R', body)
+}
+
+fun MakeAuthCleartextFrame() -> List[U8] {
+	let body: List[U8] = []
+	PushI32BE(body, 3 as I32)
+	MakeBackendFrame(b'R', body)
+}
+
+fun MakeAuthMd5Frame(salt: List[U8]) -> List[U8] {
+	let body: List[U8] = []
+	PushI32BE(body, 5 as I32)
+	PushBytes(body, salt)
+	MakeBackendFrame(b'R', body)
+}
+
+fun MakeAuthSaslFrame(mechs: List[String]) -> List[U8] {
+	let body: List[U8] = []
+	PushI32BE(body, 10 as I32)
+	var i: I64 = 0
+	for i < mechs.Len() {
+		PushCString(body, mechs[i])
+		i += 1
+	}
+	body.Push(0 as U8)
+	MakeBackendFrame(b'R', body)
+}
+
+fun MakeAuthSaslContinueFrame(data: String) -> List[U8] {
+	let body: List[U8] = []
+	PushI32BE(body, 11 as I32)
+	PushBytes(body, StringToBytes(data))
+	MakeBackendFrame(b'R', body)
+}
+
+fun MakeAuthSaslFinalFrame(data: String) -> List[U8] {
+	let body: List[U8] = []
+	PushI32BE(body, 12 as I32)
+	PushBytes(body, StringToBytes(data))
+	MakeBackendFrame(b'R', body)
+}
+
+fun MakeParameterStatusFrame(k: String, v: String) -> List[U8] {
+	let body: List[U8] = []
+	PushCString(body, k)
+	PushCString(body, v)
+	MakeBackendFrame(b'S', body)
+}
+
+fun MakeBackendKeyDataFrame(pid: I32, key: I32) -> List[U8] {
+	let body: List[U8] = []
+	PushI32BE(body, pid)
+	PushI32BE(body, key)
+	MakeBackendFrame(b'K', body)
+}
+
+fun MakeReadyForQueryFrame(status: U8) -> List[U8] {
+	let body: List[U8] = [status]
+	MakeBackendFrame(b'Z', body)
+}
+
+fun MakeRowDescriptionFrame(cols: List[ColumnInfo]) -> List[U8] {
+	let body: List[U8] = []
+	PushI16BE(body, cols.Len() as I16)
+	var i: I64 = 0
+	for i < cols.Len() {
+		let c = cols[i]
+		PushCString(body, c.name)
+		PushI32BE(body, c.tableOid)
+		PushI16BE(body, c.columnAttrNum)
+		PushI32BE(body, c.typeOid)
+		PushI16BE(body, c.typeSize)
+		PushI32BE(body, c.typeModifier)
+		PushI16BE(body, c.formatCode)
+		i += 1
+	}
+	MakeBackendFrame(b'T', body)
+}
+
+fun MakeDataRowFrame(fields: List[?List[U8]]) -> List[U8] {
+	let body: List[U8] = []
+	PushI16BE(body, fields.Len() as I16)
+	var i: I64 = 0
+	for i < fields.Len() {
+		match fields[i] {
+			.None => PushI32BE(body, -1 as I32)
+			.Some(bs) => {
+				PushI32BE(body, bs.Len() as I32)
+				PushBytes(body, bs)
+			}
+		}
+		i += 1
+	}
+	MakeBackendFrame(b'D', body)
+}
+
+fun MakeCommandCompleteFrame(tag: String) -> List[U8] {
+	let body: List[U8] = []
+	PushCString(body, tag)
+	MakeBackendFrame(b'C', body)
+}
+
+fun MakeErrorOrNoticeFrame(tag: U8, severity: String, code: String, message: String, detail: String, hint: String) -> List[U8] {
+	let body: List[U8] = []
+	body.Push(b'S')
+	PushCString(body, severity)
+	body.Push(b'V')
+	PushCString(body, severity)
+	body.Push(b'C')
+	PushCString(body, code)
+	body.Push(b'M')
+	PushCString(body, message)
+	if detail != "" {
+		body.Push(b'D')
+		PushCString(body, detail)
+	}
+	if hint != "" {
+		body.Push(b'H')
+		PushCString(body, hint)
+	}
+	body.Push(0 as U8)
+	MakeBackendFrame(tag, body)
+}
+
+fun MakeSimpleEmptyFrame(tag: U8) -> List[U8] {
+	let empty: List[U8] = []
+	MakeBackendFrame(tag, empty)
+}
+
+fun MakeParamDescFrame(oids: List[I32]) -> List[U8] {
+	let body: List[U8] = []
+	PushI16BE(body, oids.Len() as I16)
+	var i: I64 = 0
+	for i < oids.Len() {
+		PushI32BE(body, oids[i])
+		i += 1
+	}
+	MakeBackendFrame(b't', body)
+}
+
+// --- 1. Cryptographic Primitives & RFC Test Vectors ---
+
+@Test
+fun TestMd5Rfc1321AndPgPassword(t: ^testing.Test) {
+	// Official RFC 1321 Section A.5 test suite vectors.
+	t.Equal(Md5Hex(""), "d41d8cd98f00b204e9800998ecf8427e")
+	t.Equal(Md5Hex("a"), "0cc175b9c0f1b6a831c399e269772661")
+	t.Equal(Md5Hex("abc"), "900150983cd24fb0d6963f7d28e17f72")
+	t.Equal(Md5Hex("message digest"), "f96b697d7cb7938d525a2f31aaf161d0")
+	t.Equal(Md5Hex("abcdefghijklmnopqrstuvwxyz"), "c3fcd3d76192e4007dfb496cca67e13b")
+	t.Equal(Md5Hex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"), "d174ab98d277d9f5a5611c2c9f419d9f")
+
+	// PostgreSQL MD5 password hash: "md5" + md5(md5(password + user) + salt).
+	let salt: List[U8] = [0x01 as U8, 0x02 as U8, 0x03 as U8, 0x04 as U8]
+	let pwHash = match ComputeMd5Password("postgres", "secret", salt) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	// Independently verify inner = md5("secretpostgres") then md5(inner + "\x01\x02\x03\x04").
+	let inner = Md5Hex("secretpostgres")
+	let combined = StringToBytes(inner)
+	PushBytes(combined, salt)
+	t.Equal(pwHash, "md5" + BytesToHex(Md5Bytes(combined)))
+	t.Equal(pwHash.Len(), 35)
+	t.Assert(pwHash.StartsWith("md5"), "PostgreSQL MD5 hash must start with md5")
+
+	// Wrong salt length must fail.
+	let badSalt: List[U8] = [0x01 as U8, 0x02 as U8]
+	if let .Ok(_) = ComputeMd5Password("postgres", "secret", badSalt) {
+		t.Fail("expected error for non-4-byte MD5 salt")
+	}
+}
+
+@Test
+fun TestHmacAndPbkdf2Sha256Vectors(t: ^testing.Test) {
+	// RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+	let mac2 = HmacSha256Hex(StringToBytes("Jefe"), StringToBytes("what do ya want for nothing?"))
+	t.Equal(mac2, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+
+	// RFC 4231 Test Case 6: 131-byte key of 0xaa (> 64-byte SHA-256 block size)
+	let longKey: List[U8] = []
+	var i: I64 = 0
+	for i < 131 {
+		longKey.Push(0xaa as U8)
+		i += 1
+	}
+	let mac6 = HmacSha256Hex(longKey, StringToBytes("Test Using Larger Than Block-Size Key - Hash Key First"))
+	t.Equal(mac6, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+
+	// PBKDF2-HMAC-SHA-256 test vectors (password="password", salt="salt", dkLen=32)
+	let dk1 = match Pbkdf2HmacSha256(StringToBytes("password"), StringToBytes("salt"), 1, 32) {
+		.Ok(b) => BytesToHex(b)
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(dk1, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
+
+	let dk2 = match Pbkdf2HmacSha256(StringToBytes("password"), StringToBytes("salt"), 2, 32) {
+
+		.Ok(b) => BytesToHex(b)
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+
+	t.Equal(dk2, "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
+
+	let dk4096 = match Pbkdf2HmacSha256(StringToBytes("password"), StringToBytes("salt"), 4096, 32) {
+
+		.Ok(b) => BytesToHex(b)
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+
+	t.Equal(dk4096, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a")
+}
+
+@Test
+fun TestScramSha256Rfc7677Vector(t: ^testing.Test) {
+	// Official RFC 7677 Section 3 SCRAM-SHA-256 exchange vector.
+	var client = ScramClient.NewWithUser("user", "pencil", "rOprNGfwEbeRWgbNEkqO")
+	t.Equal(client.ClientFirstMessage(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+
+	let serverFirst = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+	let clientFinal = match client.ProcessServerFirst(serverFirst) {
+		.Ok(msg) => msg
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(clientFinal, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+
+	let serverFinal = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+	if let .Err(e) = client.VerifyServerFinal(serverFinal) {
+		t.Fail("RFC 7677 server signature verification failed: " + e)
+	}
+
+	// Tampered server signature must be rejected.
+	if let .Ok(_) = client.VerifyServerFinal("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") {
+		t.Fail("expected tampered SCRAM server signature to fail")
+	}
+
+	// Server error attribute must fail.
+	if let .Ok(_) = client.VerifyServerFinal("e=invalid-proof") {
+		t.Fail("expected server error attribute to fail")
+	}
+
+	// Server nonce that does not extend client nonce must be rejected.
+	var client2 = ScramClient.New("secret", "abc123")
+	if let .Ok(_) = client2.ProcessServerFirst("r=wrongprefix,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") {
+		t.Fail("expected mismatched server nonce prefix to fail")
+	}
+
+	// Username SASL escaping (`=` -> `=3D`, `,` -> `=2C`).
+	let escClient = ScramClient.NewWithUser("a=b,c", "pw", "nonce1")
+	t.Equal(escClient.ClientFirstMessage(), "n,,n=a=3Db=2Cc,r=nonce1")
+}
+
+// --- 2. Connection URL Parsing ---
+
+@Test
+fun TestParseConnUrl(t: ^testing.Test) {
+	let c1 = match ParseConnUrl("postgres://alice:s3cr%40t%2B1@db.example.com:5433/mydb?application_name=myapp&connect_timeout=5&sslmode=disable&search_path=public") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			PgConfig.Default()
+		}
+	}
+	t.Equal(c1.user, "alice")
+	t.Equal(c1.password, "s3cr@t+1")
+	t.Equal(c1.host, "db.example.com")
+	t.Equal(c1.port, 5433)
+	t.Equal(c1.database, "mydb")
+	t.Equal(c1.applicationName, "myapp")
+	t.Equal(c1.connectTimeoutMs, 5000)
+	t.Equal(c1.sslMode, "disable")
+	t.Equal(c1.extraParams.GetOr("search_path", ""), "public")
+
+	let c2 = match ParseConnUrl("postgresql://bob@localhost/testdb") {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			PgConfig.Default()
+		}
+	}
+
+	t.Equal(c2.user, "bob")
+	t.Equal(c2.password, "")
+	t.Equal(c2.host, "localhost")
+	t.Equal(c2.port, 5432)
+	t.Equal(c2.database, "testdb")
+
+	let c3 = match ParseConnUrl("postgres://user:p@ss+word@127.0.0.1:15432/app") {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			PgConfig.Default()
+		}
+	}
+
+	t.Equal(c3.user, "user")
+	t.Equal(c3.password, "p@ss+word")
+	t.Equal(c3.host, "127.0.0.1")
+	t.Equal(c3.port, 15432)
+	t.Equal(c3.database, "app")
+
+	let c4 = match ParseConnUrl("postgres://[::1]:5439/ipv6db") {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			PgConfig.Default()
+		}
+	}
+
+	t.Equal(c4.host, "::1")
+	t.Equal(c4.port, 5439)
+	t.Equal(c4.database, "ipv6db")
+
+	// Invalid URLs must fail.
+	if let .Ok(_) = ParseConnUrl("mysql://localhost/db") {
+		t.Fail("expected non-postgres scheme to fail")
+	}
+	if let .Ok(_) = ParseConnUrl("postgres://localhost:99999/db") {
+		t.Fail("expected out-of-range port to fail")
+	}
+	if let .Ok(_) = ParseConnUrl("postgres://user:bad%ZZ@localhost/db") {
+		t.Fail("expected invalid percent escape to fail")
+	}
+}
+
+// --- 3. Frontend & Backend Wire Protocol Codec ---
+
+@Test
+fun TestFrontendMessageEncoders(t: ^testing.Test) {
+	// StartupMessage
+	let params: Map[String, String] = [:]
+	params.Set("user", "postgres")
+	params.Set("database", "app")
+	let startup = EncodeStartupMessage(params)
+	let startupLen = ReadI32BE(startup, 0) as I64
+	t.Equal(startupLen, startup.Len())
+	t.Equal(ReadI32BE(startup, 4), PG_PROTOCOL_V3)
+	t.Equal(startup[startup.Len() - 1], 0 as U8)
+	t.Equal(startup[startup.Len() - 2], 0 as U8)
+
+	// CancelRequest (16 bytes) & SSLRequest (8 bytes)
+	let cancel = EncodeCancelRequest(1234 as I32, 567890 as I32)
+	t.Equal(cancel.Len(), 16)
+	t.Equal(ReadI32BE(cancel, 0), 16 as I32)
+	t.Equal(ReadI32BE(cancel, 4), PG_CANCEL_REQUEST_CODE)
+	t.Equal(ReadI32BE(cancel, 8), 1234 as I32)
+	t.Equal(ReadI32BE(cancel, 12), 567890 as I32)
+
+	let ssl = EncodeSslRequest()
+	t.Equal(ssl.Len(), 8)
+	t.Equal(ReadI32BE(ssl, 4), PG_SSL_REQUEST_CODE)
+
+	// Simple Query
+	let q = EncodeQuery("SELECT 1")
+	t.Equal(q[0], b'Q')
+	t.Equal(ReadI32BE(q, 1), 13 as I32)
+	t.Equal(q[q.Len() - 1], 0 as U8)
+
+	// Parse, Bind, Describe, Execute, Sync, Close, Terminate
+	let parseWire = EncodeParse("s1", "SELECT $1::int", [OID_INT4])
+	t.Equal(parseWire[0], b'P')
+	t.Equal(ReadI32BE(parseWire, 1) as I64 + 1, parseWire.Len())
+
+	let bindWire = EncodeBind("", "s1", [FORMAT_TEXT, FORMAT_BINARY], [.Some(StringToBytes("42")), .None], [FORMAT_TEXT])
+	t.Equal(bindWire[0], b'B')
+	t.Equal(ReadI32BE(bindWire, 1) as I64 + 1, bindWire.Len())
+
+	let descStmt = EncodeDescribeStatement("s1")
+	t.Equal(descStmt[0], b'D')
+	t.Equal(descStmt[5], b'S')
+
+	let execWire = EncodeExecute("", 0 as I32)
+	t.Equal(execWire[0], b'E')
+	t.Equal(ReadI32BE(execWire, execWire.Len() - 4), 0 as I32)
+
+	let syncWire = EncodeSync()
+	t.Equal(syncWire.Len(), 5)
+	t.Equal(syncWire[0], b'S')
+	t.Equal(ReadI32BE(syncWire, 1), 4 as I32)
+
+	let closeWire = EncodeCloseStatement("s1")
+	t.Equal(closeWire[0], b'C')
+	t.Equal(closeWire[5], b'S')
+
+	let termWire = EncodeTerminate()
+	t.Equal(termWire.Len(), 5)
+	t.Equal(termWire[0], b'X')
+	t.Equal(ReadI32BE(termWire, 1), 4 as I32)
+}
+
+@Test
+fun TestBackendMessageDecoderAndFraming(t: ^testing.Test) {
+	// Build a stream containing every backend message type back-to-back.
+	let stream: List[U8] = []
+	PushBytes(stream, MakeAuthOkFrame())
+	PushBytes(stream, MakeAuthCleartextFrame())
+	PushBytes(stream, MakeAuthMd5Frame([0xde as U8, 0xad as U8, 0xbe as U8, 0xef as U8]))
+	PushBytes(stream, MakeAuthSaslFrame(["SCRAM-SHA-256", "SCRAM-SHA-256-PLUS"]))
+	PushBytes(stream, MakeAuthSaslContinueFrame("r=abc,s=xyz,i=4096"))
+	PushBytes(stream, MakeAuthSaslFinalFrame("v=sig123"))
+	PushBytes(stream, MakeParameterStatusFrame("server_version", "17.2"))
+	PushBytes(stream, MakeBackendKeyDataFrame(9911 as I32, 424242 as I32))
+	PushBytes(stream, MakeReadyForQueryFrame(b'I'))
+	PushBytes(stream, MakeRowDescriptionFrame([ColumnInfo{
+		name: "id"
+		tableOid: 100 as I32
+		columnAttrNum: 1 as I16
+		typeOid: OID_INT8
+		typeSize: 8 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "note"
+		tableOid: 100 as I32
+		columnAttrNum: 2 as I16
+		typeOid: OID_TEXT
+		typeSize: -1 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}]))
+	PushBytes(stream, MakeDataRowFrame([.Some(StringToBytes("7")), .None]))
+	PushBytes(stream, MakeCommandCompleteFrame("INSERT 0 1"))
+	PushBytes(stream, MakeSimpleEmptyFrame(b'I'))
+	PushBytes(stream, MakeErrorOrNoticeFrame(b'E', "ERROR", "23505", "duplicate key value", "Key (email)=(a@b.c) already exists.", "Use ON CONFLICT"))
+	PushBytes(stream, MakeErrorOrNoticeFrame(b'N', "NOTICE", "00000", "relation already exists", "", ""))
+	PushBytes(stream, MakeSimpleEmptyFrame(b'1'))
+	PushBytes(stream, MakeSimpleEmptyFrame(b'2'))
+	PushBytes(stream, MakeSimpleEmptyFrame(b'3'))
+	PushBytes(stream, MakeSimpleEmptyFrame(b'n'))
+	PushBytes(stream, MakeParamDescFrame([OID_INT4, OID_TEXT]))
+	PushBytes(stream, MakeSimpleEmptyFrame(b's'))
+
+	// Partial buffer test: truncating first message must return .Ok(.None).
+	let partial = SliceByteList(stream, 0, 3)
+	match DecodeBackendMessage(partial, 0) {
+		.Ok(.None) => {}
+		_ => t.Fail("expected .Ok(.None) for truncated 3-byte prefix")
+	}
+
+	// Decode all 21 messages sequentially from `stream`.
+	var off: I64 = 0
+	var count: I64 = 0
+	for off < stream.Len() {
+		let pair = match DecodeBackendMessage(stream, off) {
+			.Ok(.Some(p)) => p
+			.Ok(.None) => {
+				t.Fail("unexpected incomplete message at offset " + I64ToString(off))
+				break
+			}
+			.Err(e) => {
+				t.Fail("decode failed at offset " + I64ToString(off) + ": " + e)
+				break
+			}
+		}
+		off += pair.1
+		let msg = pair.0
+		if count == 0 {
+			match msg {
+				.Authentication(.Ok) => {}
+				_ => t.Fail("msg 0 expected Authentication.Ok")
+			}
+		} else if count == 2 {
+			match msg {
+				.Authentication(.Md5Password(salt)) => {
+					t.Equal(salt.Len(), 4)
+					t.Equal(salt[0], 0xde as U8)
+					t.Equal(salt[3], 0xef as U8)
+				}
+				_ => t.Fail("msg 2 expected Md5Password")
+			}
+		} else if count == 3 {
+			match msg {
+				.Authentication(.Sasl(mechs)) => {
+					t.Equal(mechs.Len(), 2)
+					t.Equal(mechs[0], "SCRAM-SHA-256")
+					t.Equal(mechs[1], "SCRAM-SHA-256-PLUS")
+				}
+				_ => t.Fail("msg 3 expected Sasl")
+			}
+		} else if count == 6 {
+			match msg {
+				.ParameterStatus(k, v) => {
+					t.Equal(k, "server_version")
+					t.Equal(v, "17.2")
+				}
+				_ => t.Fail("msg 6 expected ParameterStatus")
+			}
+		} else if count == 7 {
+			match msg {
+				.BackendKeyData(pid, key) => {
+					t.Equal(pid, 9911 as I32)
+					t.Equal(key, 424242 as I32)
+				}
+				_ => t.Fail("msg 7 expected BackendKeyData")
+			}
+		} else if count == 8 {
+			match msg {
+				.ReadyForQuery(st) => t.Assert(st == .Idle, "expected TxStatus.Idle")
+				_ => t.Fail("msg 8 expected ReadyForQuery")
+			}
+		} else if count == 11 {
+			match msg {
+				.CommandComplete(tag) => {
+					t.Equal(tag, "INSERT 0 1")
+					t.Equal(ParseCommandTagRowsAffected(tag), 1)
+				}
+				_ => t.Fail("msg 11 expected CommandComplete")
+			}
+		} else if count == 13 {
+			match msg {
+				.ErrorResponse(err) => {
+					t.Equal(err.severity, "ERROR")
+					t.Equal(err.code, "23505")
+					t.Equal(err.message, "duplicate key value")
+					t.Equal(err.detail, "Key (email)=(a@b.c) already exists.")
+					t.Equal(err.hint, "Use ON CONFLICT")
+					t.Assert(err.IsUniqueViolation(), "expected IsUniqueViolation()")
+					t.Assert(err.ToString().Contains("[23505]"), "ToString must contain SQLSTATE")
+				}
+				_ => t.Fail("msg 13 expected ErrorResponse")
+			}
+		} else if count == 19 {
+			match msg {
+				.ParameterDescription(oids) => {
+					t.Equal(oids.Len(), 2)
+					t.Equal(oids[0], OID_INT4)
+					t.Equal(oids[1], OID_TEXT)
+				}
+				_ => t.Fail("msg 19 expected ParameterDescription")
+			}
+		}
+		count += 1
+	}
+	t.Equal(count, 21)
+	t.Equal(off, stream.Len())
+
+	// Command tag parsing edge cases.
+	t.Equal(ParseCommandTagRowsAffected("UPDATE 42"), 42)
+	t.Equal(ParseCommandTagRowsAffected("DELETE 0"), 0)
+	t.Equal(ParseCommandTagRowsAffected("SELECT 9"), 9)
+	t.Equal(ParseCommandTagRowsAffected("CREATE TABLE"), 0)
+	t.Equal(ParseCommandTagRowsAffected("BEGIN"), 0)
+}
+
+// --- 4. PgValue & PgRow Type Conversions ---
+
+@Test
+fun TestPgValueAndPgRowConversions(t: ^testing.Test) {
+	// Parameter encoding checks.
+	t.Assert(PgValue.Null.IsNull(), "PgValue.Null.IsNull()")
+	t.Assert(PgValue.Null.ToParamBytes() == .None, "Null should encode to .None")
+
+	match PgValue.Bool(true).ToParamBytes() {
+		.Some(bs) => t.Equal(BytesToString(bs), "t")
+		.None => t.Fail("expected Bool(true) bytes")
+	}
+	match PgValue.Int(-9876543210).ToParamBytes() {
+		.Some(bs) => t.Equal(BytesToString(bs), "-9876543210")
+		.None => t.Fail("expected Int bytes")
+	}
+	let rawBin: List[U8] = [0x00 as U8, 0x01 as U8, 0xfe as U8, 0xff as U8]
+	t.Equal(PgValue.Bytes(rawBin).ParamFormatCode(), FORMAT_BINARY)
+	t.Equal(EncodeByteaHex(rawBin), "\\x0001feff")
+
+	// Build a typed PgRow covering all supported SQL types + NULL.
+	let cols: List[ColumnInfo] = [ColumnInfo{
+		name: "flag"
+		tableOid: 0 as I32
+		columnAttrNum: 1 as I16
+		typeOid: OID_BOOL
+		typeSize: 1 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "count"
+		tableOid: 0 as I32
+		columnAttrNum: 2 as I16
+		typeOid: OID_INT8
+		typeSize: 8 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "score"
+		tableOid: 0 as I32
+		columnAttrNum: 3 as I16
+		typeOid: OID_FLOAT8
+		typeSize: 8 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "title"
+		tableOid: 0 as I32
+		columnAttrNum: 4 as I16
+		typeOid: OID_TEXT
+		typeSize: -1 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "blob"
+		tableOid: 0 as I32
+		columnAttrNum: 5 as I16
+		typeOid: OID_BYTEA
+		typeSize: -1 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "meta"
+		tableOid: 0 as I32
+		columnAttrNum: 6 as I16
+		typeOid: OID_JSONB
+		typeSize: -1 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "deleted_at"
+		tableOid: 0 as I32
+		columnAttrNum: 7 as I16
+		typeOid: OID_TEXT
+		typeSize: -1 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}]
+	let fields: List[?List[U8]] = [.Some(StringToBytes("t")), .Some(StringToBytes("123456789")), .Some(StringToBytes("3.25")), .Some(StringToBytes("hello lin")), .Some(StringToBytes("\\x0001feff")), .Some(StringToBytes("{\"ok\":true}")), .None]
+	let row = PgRow.New(cols, fields)
+	t.Equal(row.Len(), 7)
+	t.Assert(!row.IsNull(0), "col 0 non-null")
+	t.Assert(row.IsNull(6), "col 6 must be NULL")
+	t.Assert(row.IsNullByName("deleted_at"), "deleted_at must be NULL")
+
+	match row.GetBool(0) {
+		.Ok(v) => t.Assert(v, "expected true")
+		.Err(e) => t.Fail(e)
+	}
+	match row.GetI64ByName("count") {
+		.Ok(v) => t.Equal(v, 123456789)
+		.Err(e) => t.Fail(e)
+	}
+	match row.GetF64ByName("score") {
+		.Ok(v) => t.Assert(v > 3.24 && v < 3.26, "expected 3.25")
+		.Err(e) => t.Fail(e)
+	}
+	match row.GetStringByName("title") {
+		.Ok(v) => t.Equal(v, "hello lin")
+		.Err(e) => t.Fail(e)
+	}
+	match row.GetBytesByName("blob") {
+		.Ok(bs) => t.Assert(BytesEqual(bs, rawBin), "BYTEA hex decode mismatch")
+		.Err(e) => t.Fail(e)
+	}
+	match row.GetValueByName("meta") {
+		.Ok(.Json(j)) => t.Equal(j, "{\"ok\":true}")
+		_ => t.Fail("expected PgValue.Json for JSONB column")
+	}
+	match row.GetValue(6) {
+		.Ok(.Null) => {}
+		_ => t.Fail("expected PgValue.Null for NULL column")
+	}
+	match row.GetOptString(6) {
+		.Ok(.None) => {}
+		_ => t.Fail("expected .Ok(.None) for GetOptString on NULL")
+	}
+	if let .Ok(_) = row.GetString(6) {
+		t.Fail("GetString on NULL must fail")
+	}
+
+	// Legacy PostgreSQL bytea escape format decoding (`\\` and `\ooo`).
+	match DecodeByteaText("ab\\\\\\000\\377z") {
+		.Ok(bs) => {
+			t.Equal(bs.Len(), 6)
+			t.Equal(bs[0], b'a')
+			t.Equal(bs[1], b'b')
+			t.Equal(bs[2], b'\\')
+			t.Equal(bs[3], 0x00 as U8)
+			t.Equal(bs[4], 0xff as U8)
+			t.Equal(bs[5], b'z')
+		}
+		.Err(e) => t.Fail(e)
+	}
+}

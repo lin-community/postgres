@@ -1,0 +1,820 @@
+//! High-level networked PostgreSQL v3.0 client (`PgConn`) and connection pool (`PgPool`)
+//! built on `std.net.TcpStream`.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+import std.rand
+
+pub struct PreparedStatement {
+	pub name: String
+	pub sql: String
+	pub paramOids: List[I32]
+	pub columns: List[ColumnInfo]
+}
+
+/// Metadata for a server-side prepared statement created by `PgConn.Prepare`.
+
+fun SendAllWire(stream: net.TcpStream, bytes: List[U8]) -> Unit ! PgError {
+	let data = BytesToString(bytes)
+	var offset: I64 = 0
+	for offset < data.Len() {
+		let sent = match stream.Send(data.Slice(offset, data.Len())) {
+			.Ok(n) => n
+			.Err(e) => return .Err(PgError.Client("postgres: tcp send failed: " + e))
+		}
+		if sent <= 0 {
+			return .Err(PgError.Client("postgres: socket closed during write"))
+		}
+		offset += sent
+	}
+	.Ok(.())
+}
+
+fun BuildBindInputs(params: List[PgValue]) -> struct(List[I32], List[I16], List[?List[U8]]) {
+	let oids: List[I32] = []
+	let fmts: List[I16] = []
+	let encoded: List[?List[U8]] = []
+	var i: I64 = 0
+	for i < params.Len() {
+		let p = params[i]
+		oids.Push(p.ParamOid())
+		fmts.Push(p.ParamFormatCode())
+		encoded.Push(p.ToParamBytes())
+		i += 1
+	}
+	.(oids, fmts, encoded)
+}
+
+fun GenerateScramNonce() -> String ! PgError {
+	let raw = match rand.RandomBytes(18) {
+		.Ok(bs) => bs
+		.Err(e) => return .Err(PgError.Client("postgres: CSPRNG failed: " + e.ToString()))
+	}
+	.Ok(Base64EncodeBytes(raw))
+}
+
+fun ContainsString(items: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	for i < items.Len() {
+		if items[i] == target { return true }
+		i += 1
+	}
+	false
+}
+
+pub struct PgConn {
+	stream: net.TcpStream
+	readBuf: List[U8]
+	readPos: I64
+	pub processId: I32
+	pub secretKey: I32
+	pub txStatus: TxStatus
+	pub serverParams: Map[String, String]
+	pub notices: List[PgError]
+	pub config: PgConfig
+	closed: Bool
+}
+
+def PgConn {
+	/// A live PostgreSQL v3.0 client connection over `std.net.TcpStream`.
+
+	/// Connects to a PostgreSQL server using `config` and completes v3.0 startup & authentication.
+	pub fun Connect(config: PgConfig) -> PgConn ! PgError {
+		if config.sslMode == "require" || config.sslMode == "verify-ca" || config.sslMode == "verify-full" {
+			return .Err(PgError.Client("postgres: TLS sslmode=" + config.sslMode + " is not supported over plain std.net.TcpStream"))
+		}
+		let ip = match net.ResolveHost(config.host) {
+			.Ok(addr) => addr
+			.Err(e) => return .Err(PgError.Client("postgres: failed to resolve host '" + config.host + "': " + e))
+		}
+		var stream = match net.TcpStream.Connect(ip, config.port) {
+			.Ok(s) => s
+			.Err(e) => return .Err(PgError.Client("postgres: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
+		}
+		if config.readTimeoutMs > 0 {
+			stream.SetReadTimeoutMs(config.readTimeoutMs)
+		}
+		if config.connectTimeoutMs > 0 {
+			stream.SetWriteTimeoutMs(config.connectTimeoutMs)
+		}
+		PgConn.FromStream(stream, config)
+	}
+
+	/// Parses `url` (`postgres://...` or `postgresql://...`) and connects to the PostgreSQL server.
+
+	pub fun ConnectUrl(url: String) -> PgConn ! PgError {
+		let cfg = match ParseConnUrl(url) {
+			.Ok(c) => c
+			.Err(e) => return .Err(PgError.Client(e))
+		}
+		PgConn.Connect(cfg)
+	}
+
+	/// Runs the PostgreSQL v3.0 startup and authentication handshake over an already-connected `TcpStream`.
+
+	pub fun FromStream(stream: net.TcpStream, config: PgConfig) -> PgConn ! PgError {
+		let emptyBuf: List[U8] = []
+		let params: Map[String, String] = [:]
+		let notices: List[PgError] = []
+		var conn = PgConn{
+			stream: stream
+			readBuf: emptyBuf
+			readPos: 0
+			processId: 0 as I32
+			secretKey: 0 as I32
+			txStatus: .Idle
+			serverParams: params
+			notices: notices
+			config: config
+			closed: false
+		}
+
+		let startupWire = EncodeStartupMessage(config.StartupParams())
+		if let .Err(e) = conn.WriteWire(startupWire) {
+			conn.ForceClose()
+			return .Err(e)
+		}
+
+		var scram = ScramClient.New("", "")
+		var scramActive = false
+		var scramVerified = false
+
+		for {
+			let msg = match conn.ReadMessage() {
+				.Ok(m) => m
+				.Err(e) => {
+					conn.ForceClose()
+					return .Err(e)
+				}
+			}
+			match msg {
+				.Authentication(auth) => {
+					match auth {
+						.Ok => {
+							if scramActive && !scramVerified {
+								conn.ForceClose()
+								return .Err(PgError.Client("postgres: server sent AuthenticationOk without completing SCRAM-SHA-256 verification"))
+							}
+						}
+						.CleartextPassword => {
+							let pwWire = EncodePasswordMessage(config.password)
+							if let .Err(e) = conn.WriteWire(pwWire) {
+								conn.ForceClose()
+								return .Err(e)
+							}
+						}
+						.Md5Password(salt) => {
+							let hashed = match ComputeMd5Password(config.user, config.password, salt) {
+								.Ok(h) => h
+								.Err(e) => {
+									conn.ForceClose()
+									return .Err(PgError.Client(e))
+								}
+							}
+							if let .Err(e) = conn.WriteWire(EncodePasswordMessage(hashed)) {
+								conn.ForceClose()
+								return .Err(e)
+							}
+						}
+						.Sasl(mechs) => {
+							if !ContainsString(mechs, "SCRAM-SHA-256") {
+								conn.ForceClose()
+								return .Err(PgError.Client("postgres: server does not advertise SCRAM-SHA-256 SASL mechanism"))
+							}
+							let nonce = match GenerateScramNonce() {
+								.Ok(n) => n
+								.Err(e) => {
+									conn.ForceClose()
+									return .Err(e)
+								}
+							}
+							scram = ScramClient.New(config.password, nonce)
+							scramActive = true
+							scramVerified = false
+							let firstBytes = StringToBytes(scram.ClientFirstMessage())
+							let wire = EncodeSaslInitialResponse("SCRAM-SHA-256", firstBytes)
+							if let .Err(e) = conn.WriteWire(wire) {
+								conn.ForceClose()
+								return .Err(e)
+							}
+						}
+						.SaslContinue(serverFirstBytes) => {
+							if !scramActive {
+								conn.ForceClose()
+								return .Err(PgError.Client("postgres: unexpected AuthenticationSASLContinue"))
+							}
+							let clientFinal = match scram.ProcessServerFirst(BytesToString(serverFirstBytes)) {
+								.Ok(cf) => cf
+								.Err(e) => {
+									conn.ForceClose()
+									return .Err(PgError.Client(e))
+								}
+							}
+							let wire = EncodeSaslResponse(StringToBytes(clientFinal))
+							if let .Err(e) = conn.WriteWire(wire) {
+								conn.ForceClose()
+								return .Err(e)
+							}
+						}
+						.SaslFinal(serverFinalBytes) => {
+							if !scramActive {
+								conn.ForceClose()
+								return .Err(PgError.Client("postgres: unexpected AuthenticationSASLFinal"))
+							}
+							if let .Err(e) = scram.VerifyServerFinal(BytesToString(serverFinalBytes)) {
+								conn.ForceClose()
+								return .Err(PgError.Client(e))
+							}
+							scramVerified = true
+						}
+						.Unsupported(code) => {
+							conn.ForceClose()
+							return .Err(PgError.Client("postgres: unsupported authentication method code: " + I64ToString(code as I64)))
+						}
+					}
+				}
+				.ParameterStatus(k, v) => {
+					conn.serverParams.Set(k, v)
+				}
+				.BackendKeyData(pid, key) => {
+					conn.processId = pid
+					conn.secretKey = key
+				}
+				.NoticeResponse(notice) => {
+					conn.notices.Push(notice)
+				}
+				.ErrorResponse(err) => {
+					conn.ForceClose()
+					return .Err(err)
+				}
+				.ReadyForQuery(st) => {
+					conn.txStatus = st
+					return .Ok(conn)
+				}
+				_ => {}
+			}
+		}
+		.Err(PgError.Client("postgres: startup handshake did not complete"))
+	}
+
+	fun ForceClose(var self) {
+		if !self.closed {
+			self.closed = true
+			self.stream.Close()
+		}
+	}
+
+	fun WriteWire(var self, bytes: List[U8]) -> Unit ! PgError {
+		if self.closed { return .Err(PgError.Client("postgres: connection is closed")) }
+		if let .Err(e) = SendAllWire(self.stream, bytes) {
+			self.ForceClose()
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	fun CompactReadBuf(var self) {
+		let rem = self.readBuf.Len() - self.readPos
+		if rem <= 0 {
+			self.readBuf.Clear()
+			self.readPos = 0
+			return
+		}
+		if self.readPos >= 4096 && self.readPos * 2 >= self.readBuf.Len() {
+			self.readBuf = SliceByteList(self.readBuf, self.readPos, self.readBuf.Len())
+			self.readPos = 0
+		}
+	}
+
+	fun ReadMessage(var self) -> BackendMessage ! PgError {
+		if self.closed { return .Err(PgError.Client("postgres: connection is closed")) }
+		for {
+			let decoded = match DecodeBackendMessage(self.readBuf, self.readPos) {
+				.Ok(v) => v
+				.Err(e) => {
+					self.ForceClose()
+					return .Err(PgError.Client(e))
+				}
+			}
+			match decoded {
+				.Some(pair) => {
+					self.readPos += pair.1
+					self.CompactReadBuf()
+					return .Ok(pair.0)
+				}
+				.None => {
+					let chunk = match self.stream.Recv(16384) {
+						.Ok(c) => c
+						.Err(e) => {
+							self.ForceClose()
+							return .Err(PgError.Client("postgres: tcp recv failed: " + e))
+						}
+					}
+					if chunk.Len() == 0 {
+						self.ForceClose()
+						return .Err(PgError.Client("postgres: unexpected EOF from server"))
+					}
+					var i: I64 = 0
+					for i < chunk.Len() {
+						self.readBuf.Push(chunk.ByteAt(i))
+						i += 1
+					}
+				}
+			}
+		}
+		.Err(PgError.Client("postgres: connection closed"))
+	}
+
+	/// Returns `true` if this connection has been closed.
+
+	pub fun IsClosed(self) -> Bool {
+		self.closed
+	}
+
+	/// Returns the most recent `TxStatus` reported by PostgreSQL (`Idle`, `InTx`, or `Failed`).
+
+	pub fun TxStatus(self) -> TxStatus {
+		self.txStatus
+	}
+
+	/// Looks up a server runtime parameter reported via `ParameterStatus` (e.g. `"server_version"`).
+
+	pub fun ServerParam(self, name: String) -> String {
+		self.serverParams.GetOr(name, "")
+	}
+
+	/// Sends `Terminate` (`'X'`) and closes the underlying TCP connection (idempotent).
+
+	pub fun Close(var self) {
+		if !self.closed {
+			_ = SendAllWire(self.stream, EncodeTerminate())
+			self.closed = true
+			self.stream.Close()
+		}
+	}
+
+	/// Verifies the connection is alive by executing `SELECT 1`.
+
+	pub fun Ping(var self) -> Unit ! PgError {
+		_ = try self.Exec("SELECT 1")
+		.Ok(.())
+	}
+
+	fun RunSimpleQuery(var self, sql: String, collectRows: Bool) -> QueryResult ! PgError {
+		try self.WriteWire(EncodeQuery(sql))
+		var cols: List[ColumnInfo] = []
+		var rows: List[PgRow] = []
+		var cmdTag = ""
+		var hasErr = false
+		var firstErr = PgError.Client("")
+
+		for {
+			let msg = try self.ReadMessage()
+			match msg {
+				.RowDescription(c) => {
+					cols = c
+					rows = []
+				}
+				.DataRow(fields) => {
+					if collectRows {
+						rows.Push(PgRow.New(cols, fields))
+					}
+				}
+				.CommandComplete(tag) => {
+					cmdTag = tag
+				}
+				.EmptyQueryResponse => {
+					cmdTag = ""
+				}
+				.NoticeResponse(notice) => {
+					self.notices.Push(notice)
+				}
+				.ErrorResponse(err) => {
+					if !hasErr {
+						hasErr = true
+						firstErr = err
+					}
+				}
+				.ReadyForQuery(st) => {
+					self.txStatus = st
+					break
+				}
+				_ => {}
+			}
+		}
+
+		if hasErr { return .Err(firstErr) }
+		.Ok(QueryResult{
+			columns: cols
+			rows: rows
+			commandTag: cmdTag
+			rowsAffected: ParseCommandTagRowsAffected(cmdTag)
+		})
+	}
+
+	/// Executes a simple query (`'Q'`) and returns its `QueryResult` (discarding any result rows).
+
+	pub fun Exec(var self, sql: String) -> QueryResult ! PgError {
+		self.RunSimpleQuery(sql, false)
+	}
+
+	/// Executes a simple query (`'Q'`) and returns its `QueryResult` including all columns and rows.
+
+	pub fun Query(var self, sql: String) -> QueryResult ! PgError {
+		self.RunSimpleQuery(sql, true)
+	}
+
+	fun RunExtendedDrain(var self, collectRows: Bool) -> QueryResult ! PgError {
+		var cols: List[ColumnInfo] = []
+		var rows: List[PgRow] = []
+		var cmdTag = ""
+		var hasErr = false
+		var firstErr = PgError.Client("")
+
+		for {
+			let msg = try self.ReadMessage()
+			match msg {
+				.ParseComplete => {}
+				.BindComplete => {}
+				.CloseComplete => {}
+				.NoData => {
+					cols = []
+				}
+				.ParameterDescription(_) => {}
+				.RowDescription(c) => {
+					cols = c
+					rows = []
+				}
+				.DataRow(fields) => {
+					if collectRows {
+						rows.Push(PgRow.New(cols, fields))
+					}
+				}
+				.CommandComplete(tag) => {
+					cmdTag = tag
+				}
+				.EmptyQueryResponse => {
+					cmdTag = ""
+				}
+				.PortalSuspended => {}
+				.NoticeResponse(notice) => {
+					self.notices.Push(notice)
+				}
+				.ErrorResponse(err) => {
+					if !hasErr {
+						hasErr = true
+						firstErr = err
+					}
+				}
+				.ReadyForQuery(st) => {
+					self.txStatus = st
+					break
+				}
+				_ => {}
+			}
+		}
+
+		if hasErr { return .Err(firstErr) }
+		.Ok(QueryResult{
+			columns: cols
+			rows: rows
+			commandTag: cmdTag
+			rowsAffected: ParseCommandTagRowsAffected(cmdTag)
+		})
+	}
+
+	/// Executes a parameterized extended query (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`)
+	/// using positional `$1, $2, ...` placeholders and returns all columns and rows.
+
+	pub fun QueryParams(var self, sql: String, params: List[PgValue]) -> QueryResult ! PgError {
+		let inputs = BuildBindInputs(params)
+		let resultFmts: List[I16] = []
+		let wire: List[U8] = []
+		PushBytes(wire, EncodeParse("", sql, inputs.0))
+		PushBytes(wire, EncodeBind("", "", inputs.1, inputs.2, resultFmts))
+		PushBytes(wire, EncodeDescribePortal(""))
+		PushBytes(wire, EncodeExecute("", 0 as I32))
+		PushBytes(wire, EncodeSync())
+		try self.WriteWire(wire)
+		self.RunExtendedDrain(true)
+	}
+
+	/// Executes a parameterized extended command (`Parse` + `Bind` + `Execute` + `Sync`)
+	/// using positional `$1, $2, ...` placeholders and returns `commandTag` and `rowsAffected`.
+
+	pub fun ExecParams(var self, sql: String, params: List[PgValue]) -> QueryResult ! PgError {
+		let inputs = BuildBindInputs(params)
+		let resultFmts: List[I16] = []
+		let wire: List[U8] = []
+		PushBytes(wire, EncodeParse("", sql, inputs.0))
+		PushBytes(wire, EncodeBind("", "", inputs.1, inputs.2, resultFmts))
+		PushBytes(wire, EncodeExecute("", 0 as I32))
+		PushBytes(wire, EncodeSync())
+		try self.WriteWire(wire)
+		self.RunExtendedDrain(false)
+	}
+
+	/// Creates a named server-side prepared statement (`Parse` + `Describe('S')` + `Sync`).
+
+	pub fun Prepare(var self, name: String, sql: String) -> PreparedStatement ! PgError {
+		let emptyOids: List[I32] = []
+		let wire: List[U8] = []
+		PushBytes(wire, EncodeParse(name, sql, emptyOids))
+		PushBytes(wire, EncodeDescribeStatement(name))
+		PushBytes(wire, EncodeSync())
+		try self.WriteWire(wire)
+
+		var paramOids: List[I32] = []
+		var cols: List[ColumnInfo] = []
+		var hasErr = false
+		var firstErr = PgError.Client("")
+
+		for {
+			let msg = try self.ReadMessage()
+			match msg {
+				.ParseComplete => {}
+				.ParameterDescription(oids) => {
+					paramOids = oids
+				}
+				.RowDescription(c) => {
+					cols = c
+				}
+				.NoData => {
+					cols = []
+				}
+				.NoticeResponse(notice) => {
+					self.notices.Push(notice)
+				}
+				.ErrorResponse(err) => {
+					if !hasErr {
+						hasErr = true
+						firstErr = err
+					}
+				}
+				.ReadyForQuery(st) => {
+					self.txStatus = st
+					break
+				}
+				_ => {}
+			}
+		}
+
+		if hasErr { return .Err(firstErr) }
+		.Ok(PreparedStatement{
+			name: name
+			sql: sql
+			paramOids: paramOids
+			columns: cols
+		})
+	}
+
+	/// Executes a previously prepared statement `name` with `params` and returns all rows.
+
+	pub fun QueryPrepared(var self, name: String, params: List[PgValue]) -> QueryResult ! PgError {
+		let inputs = BuildBindInputs(params)
+		let resultFmts: List[I16] = []
+		let wire: List[U8] = []
+		PushBytes(wire, EncodeBind("", name, inputs.1, inputs.2, resultFmts))
+		PushBytes(wire, EncodeDescribePortal(""))
+		PushBytes(wire, EncodeExecute("", 0 as I32))
+		PushBytes(wire, EncodeSync())
+		try self.WriteWire(wire)
+		self.RunExtendedDrain(true)
+	}
+
+	/// Executes a previously prepared statement `name` with `params` and discards rows.
+
+	pub fun ExecPrepared(var self, name: String, params: List[PgValue]) -> QueryResult ! PgError {
+		let inputs = BuildBindInputs(params)
+		let resultFmts: List[I16] = []
+		let wire: List[U8] = []
+		PushBytes(wire, EncodeBind("", name, inputs.1, inputs.2, resultFmts))
+		PushBytes(wire, EncodeExecute("", 0 as I32))
+		PushBytes(wire, EncodeSync())
+		try self.WriteWire(wire)
+		self.RunExtendedDrain(false)
+	}
+
+	/// Deallocates a named prepared statement on the server (`Close('S')` + `Sync`).
+
+	pub fun ClosePrepared(var self, name: String) -> Unit ! PgError {
+		let wire: List[U8] = []
+		PushBytes(wire, EncodeCloseStatement(name))
+		PushBytes(wire, EncodeSync())
+		try self.WriteWire(wire)
+		_ = try self.RunExtendedDrain(false)
+		.Ok(.())
+	}
+
+	/// Begins a database transaction (`BEGIN`).
+
+	pub fun Begin(var self) -> Unit ! PgError {
+		_ = try self.Exec("BEGIN")
+		.Ok(.())
+	}
+
+	/// Commits the current database transaction (`COMMIT`).
+
+	pub fun Commit(var self) -> Unit ! PgError {
+		_ = try self.Exec("COMMIT")
+		.Ok(.())
+	}
+
+	/// Rolls back the current database transaction (`ROLLBACK`).
+
+	pub fun Rollback(var self) -> Unit ! PgError {
+		_ = try self.Exec("ROLLBACK")
+		.Ok(.())
+	}
+
+	/// Sends an out-of-band `CancelRequest` on a fresh TCP connection to cancel the currently running query.
+
+	pub fun Cancel(self) -> Unit ! PgError {
+		if self.processId == 0 as I32 && self.secretKey == 0 as I32 {
+			return .Err(PgError.Client("postgres: server did not provide BackendKeyData for cancellation"))
+		}
+		let ip = match net.ResolveHost(self.config.host) {
+			.Ok(addr) => addr
+			.Err(e) => return .Err(PgError.Client("postgres: failed to resolve host for cancel: " + e))
+		}
+		var cancelStream = match net.TcpStream.Connect(ip, self.config.port) {
+			.Ok(s) => s
+			.Err(e) => return .Err(PgError.Client("postgres: failed to connect for cancel: " + e))
+		}
+		defer {
+			cancelStream.Close()
+		}
+		SendAllWire(cancelStream, EncodeCancelRequest(self.processId, self.secretKey))
+	}
+}
+
+pub struct PgPool {
+	pub config: PgConfig
+	idle: List[PgConn]
+	activeCount: I64
+	maxConns: I64
+	maxIdle: I64
+	closed: Bool
+}
+
+def PgPool {
+	// --- Connection Pool ---
+
+	/// Connection pool managing reusable idle `PgConn` connections with bounded capacity.
+
+	/// Creates a new `PgPool` with `maxConns` (defaults to `4` if `<= 0`) and `maxIdle = maxConns`.
+	pub fun New(config: PgConfig, maxConns: I64) -> PgPool {
+		let cap = if maxConns <= 0 { 4 } else { maxConns }
+		PgPool.NewWithIdle(config, cap, cap)
+	}
+
+	/// Creates a new `PgPool` with explicit `maxConns` and `maxIdle` limits.
+
+	pub fun NewWithIdle(config: PgConfig, maxConns: I64, maxIdle: I64) -> PgPool {
+		let cap = if maxConns <= 0 { 4 } else { maxConns }
+		let idleCap = if maxIdle < 0 {
+			0
+		} else if maxIdle > cap {
+			cap
+		} else {
+			maxIdle
+		}
+		let empty: List[PgConn] = []
+		PgPool{
+			config: config
+			idle: empty
+			activeCount: 0
+			maxConns: cap
+			maxIdle: idleCap
+			closed: false
+		}
+	}
+
+	/// Returns the current number of idle connections cached in the pool.
+
+	pub fun IdleCount(self) -> I64 {
+		self.idle.Len()
+	}
+
+	/// Returns the number of connections currently checked out from the pool.
+
+	pub fun ActiveCount(self) -> I64 {
+		self.activeCount
+	}
+
+	/// Returns the configured maximum total connection capacity of the pool.
+
+	pub fun MaxConns(self) -> I64 {
+		self.maxConns
+	}
+
+	/// Returns the current total number of open connections (`ActiveCount() + IdleCount()`).
+
+	pub fun TotalCount(self) -> I64 {
+		self.activeCount + self.idle.Len()
+	}
+
+	/// Returns `true` if the pool has been closed.
+
+	pub fun IsClosed(self) -> Bool {
+		self.closed
+	}
+
+	/// Acquires a connection from the idle cache or opens a new connection if under `maxConns`.
+
+	pub fun Acquire(var self) -> PgConn ! PgError {
+		if self.closed {
+			return .Err(PgError.Client("postgres: connection pool is closed"))
+		}
+		for self.idle.Len() > 0 {
+			let conn = self.idle.Pop()
+			if !conn.IsClosed() {
+				self.activeCount += 1
+				return .Ok(conn)
+			}
+		}
+		if self.activeCount >= self.maxConns {
+			return .Err(PgError.Client("postgres: connection pool exhausted (maxConns=" + I64ToString(self.maxConns) + ")"))
+		}
+		let conn = try PgConn.Connect(self.config)
+		self.activeCount += 1
+		.Ok(conn)
+	}
+
+	/// Returns a previously acquired connection back to the pool (or closes it if unhealthy/over capacity).
+
+	pub fun Release(var self, conn: PgConn) {
+		var c = conn
+		if self.activeCount > 0 {
+			self.activeCount -= 1
+		}
+		if self.closed || c.IsClosed() {
+			c.Close()
+			return
+		}
+		if c.TxStatus() != .Idle {
+			if let .Err(_) = c.Rollback() {
+				c.Close()
+				return
+			}
+			if c.TxStatus() != .Idle {
+				c.Close()
+				return
+			}
+		}
+		if self.idle.Len() >= self.maxIdle {
+			c.Close()
+			return
+		}
+		self.idle.Push(c)
+	}
+
+	/// Acquires a pooled connection, runs `Exec(sql)`, and releases the connection.
+
+	pub fun Exec(var self, sql: String) -> QueryResult ! PgError {
+		var conn = try self.Acquire()
+		let res = conn.Exec(sql)
+		self.Release(conn)
+		res
+	}
+
+	/// Acquires a pooled connection, runs `Query(sql)`, and releases the connection.
+
+	pub fun Query(var self, sql: String) -> QueryResult ! PgError {
+		var conn = try self.Acquire()
+		let res = conn.Query(sql)
+		self.Release(conn)
+		res
+	}
+
+	/// Acquires a pooled connection, runs `ExecParams(sql, params)`, and releases the connection.
+
+	pub fun ExecParams(var self, sql: String, params: List[PgValue]) -> QueryResult ! PgError {
+		var conn = try self.Acquire()
+		let res = conn.ExecParams(sql, params)
+		self.Release(conn)
+		res
+	}
+
+	/// Acquires a pooled connection, runs `QueryParams(sql, params)`, and releases the connection.
+
+	pub fun QueryParams(var self, sql: String, params: List[PgValue]) -> QueryResult ! PgError {
+		var conn = try self.Acquire()
+		let res = conn.QueryParams(sql, params)
+		self.Release(conn)
+		res
+	}
+
+	/// Closes all idle connections and prevents future acquisitions (idempotent).
+
+	pub fun Close(var self) {
+		self.closed = true
+		for self.idle.Len() > 0 {
+			var conn = self.idle.Pop()
+			conn.Close()
+		}
+	}
+}

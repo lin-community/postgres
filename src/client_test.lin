@@ -1,0 +1,811 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.os
+import std.testing
+
+// --- Mock Loopback PostgreSQL v3.0 Wire Server Helpers ---
+
+fun MockReadExact(stream: net.TcpStream, buf: List[U8], need: I64) -> Bool {
+	for buf.Len() < need {
+		match stream.Recv(4096) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 { return false }
+				var i: I64 = 0
+				for i < chunk.Len() {
+					buf.Push(chunk.ByteAt(i))
+					i += 1
+				}
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun MockConsume(buf: List[U8], count: I64) -> List[U8] {
+	let rem = SliceByteList(buf, count, buf.Len())
+	buf.Clear()
+	var i: I64 = 0
+	for i < rem.Len() {
+		buf.Push(rem[i])
+		i += 1
+	}
+	rem
+}
+
+fun MockReadStartup(stream: net.TcpStream, buf: List[U8]) -> Bool {
+	if !MockReadExact(stream, buf, 4) { return false }
+	let totalLen = ReadI32BE(buf, 0) as I64
+	if totalLen < 8 { return false }
+	if !MockReadExact(stream, buf, totalLen) { return false }
+	let proto = ReadI32BE(buf, 4)
+	_ = MockConsume(buf, totalLen)
+	proto == PG_PROTOCOL_V3
+}
+
+fun MockReadFrontendMsg(stream: net.TcpStream, buf: List[U8]) -> ?struct(U8, List[U8]) {
+	if !MockReadExact(stream, buf, 5) { return .None }
+	let tag = buf[0]
+	let msgLen = ReadI32BE(buf, 1) as I64
+	if msgLen < 4 { return .None }
+	let total = 1 + msgLen
+	if !MockReadExact(stream, buf, total) { return .None }
+	let payload = SliceByteList(buf, 5, total)
+	_ = MockConsume(buf, total)
+	.Some(.(tag, payload))
+}
+
+fun MockSend(stream: net.TcpStream, wire: List[U8]) {
+	_ = SendAllWire(stream, wire)
+}
+
+fun MockSendReadyBlock(stream: net.TcpStream, status: U8) {
+	let out: List[U8] = []
+	PushBytes(out, MakeParameterStatusFrame("server_version", "17.2-mock"))
+	PushBytes(out, MakeParameterStatusFrame("client_encoding", "UTF8"))
+	PushBytes(out, MakeBackendKeyDataFrame(4242 as I32, 987654 as I32))
+	PushBytes(out, MakeReadyForQueryFrame(status))
+	MockSend(stream, out)
+}
+
+fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: String, expectedPass: String) {
+	defer {
+		stream.Close()
+	}
+	let buf: List[U8] = []
+	if !MockReadStartup(stream, buf) { return }
+
+	if authMode == "trust" {
+		let out: List[U8] = []
+		PushBytes(out, MakeAuthOkFrame())
+		MockSend(stream, out)
+	} else if authMode == "cleartext" {
+		MockSend(stream, MakeAuthCleartextFrame())
+		match MockReadFrontendMsg(stream, buf) {
+			.Some(msg) => {
+				if msg.0 != b'p' { return }
+				let gotPw = match ReadCStringAt(msg.1, 0, msg.1.Len()) {
+					.Ok(p) => p.0
+					.Err(_) => ""
+				}
+				if gotPw != expectedPass {
+					MockSend(stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "password authentication failed", "", ""))
+					return
+				}
+				MockSend(stream, MakeAuthOkFrame())
+			}
+			.None => return
+		}
+	} else if authMode == "md5" {
+		let salt: List[U8] = [0x11 as U8, 0x22 as U8, 0x33 as U8, 0x44 as U8]
+		MockSend(stream, MakeAuthMd5Frame(salt))
+		match MockReadFrontendMsg(stream, buf) {
+			.Some(msg) => {
+				if msg.0 != b'p' { return }
+				let gotPw = match ReadCStringAt(msg.1, 0, msg.1.Len()) {
+					.Ok(p) => p.0
+					.Err(_) => ""
+				}
+				let want = match ComputeMd5Password(expectedUser, expectedPass, salt) {
+					.Ok(h) => h
+					.Err(_) => ""
+				}
+				if gotPw != want {
+					MockSend(stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "md5 authentication failed", "", ""))
+					return
+				}
+				MockSend(stream, MakeAuthOkFrame())
+			}
+			.None => return
+		}
+	} else if authMode == "scram" {
+		MockSend(stream, MakeAuthSaslFrame(["SCRAM-SHA-256"]))
+		let initMsg = match MockReadFrontendMsg(stream, buf) {
+			.Some(m) => m
+			.None => return
+		}
+		if initMsg.0 != b'p' { return }
+		let mechPair = match ReadCStringAt(initMsg.1, 0, initMsg.1.Len()) {
+			.Ok(p) => p
+			.Err(_) => return
+		}
+		if mechPair.0 != "SCRAM-SHA-256" { return }
+		let respLen = ReadI32BE(initMsg.1, mechPair.1) as I64
+		let clientFirst = BytesToString(SliceByteList(initMsg.1, mechPair.1 + 4, mechPair.1 + 4 + respLen))
+		if !clientFirst.StartsWith("n,,") { return }
+		let clientFirstBare = clientFirst.Slice(3, clientFirst.Len())
+		let rIdx = clientFirstBare.IndexOf("r=")
+		if rIdx < 0 { return }
+		let clientNonce = clientFirstBare.Slice(rIdx + 2, clientFirstBare.Len())
+		let serverNonce = clientNonce + "SERVERNONCE42"
+		let salt: List[U8] = [0x53 as U8, 0x41 as U8, 0x4c as U8, 0x54 as U8, 0x31 as U8, 0x32 as U8, 0x33 as U8, 0x34 as U8]
+		let saltB64 = Base64EncodeBytes(salt)
+		let iters: I64 = 16
+		let serverFirst = "r=" + serverNonce + ",s=" + saltB64 + ",i=" + I64ToString(iters)
+		MockSend(stream, MakeAuthSaslContinueFrame(serverFirst))
+
+		let finalMsg = match MockReadFrontendMsg(stream, buf) {
+
+			.Some(m) => m
+			.None => return
+		}
+
+		if finalMsg.0 != b'p' { return }
+		let clientFinal = BytesToString(finalMsg.1)
+		let pIdx = clientFinal.IndexOf(",p=")
+		if pIdx < 0 { return }
+		let clientFinalWithoutProof = clientFinal.Slice(0, pIdx)
+		let proofB64 = clientFinal.Slice(pIdx + 3, clientFinal.Len())
+		let gotProof = match Base64DecodeBytes(proofB64) {
+			.Ok(bs) => bs
+			.Err(_) => return
+		}
+
+		let salted = match Pbkdf2HmacSha256(StringToBytes(expectedPass), salt, iters, 32) {
+
+			.Ok(bs) => bs
+			.Err(_) => return
+		}
+
+		let clientKey = HmacSha256Bytes(salted, StringToBytes("Client Key"))
+		let storedKey = Sha256OfBytes(clientKey)
+		let authMsg = StringToBytes(clientFirstBare + "," + serverFirst + "," + clientFinalWithoutProof)
+		let clientSig = HmacSha256Bytes(storedKey, authMsg)
+		let expectedProof: List[U8] = []
+		var xi: I64 = 0
+		for xi < 32 {
+			expectedProof.Push(clientKey[xi] ^ clientSig[xi])
+			xi += 1
+		}
+		if !ConstantTimeEqual(gotProof, expectedProof) {
+			MockSend(stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "SCRAM authentication failed", "", ""))
+			return
+		}
+		let serverKey = HmacSha256Bytes(salted, StringToBytes("Server Key"))
+		let serverSig = HmacSha256Bytes(serverKey, authMsg)
+		let out: List[U8] = []
+		PushBytes(out, MakeAuthSaslFinalFrame("v=" + Base64EncodeBytes(serverSig)))
+		PushBytes(out, MakeAuthOkFrame())
+		MockSend(stream, out)
+	}
+
+	MockSendReadyBlock(stream, b'I')
+
+	var txState: U8 = b'I'
+	var lastBoundParam = ""
+	var pendingReply: List[U8] = []
+
+	for {
+		let msg = match MockReadFrontendMsg(stream, buf) {
+			.Some(m) => m
+			.None => break
+		}
+		let tag = msg.0
+		let payload = msg.1
+		if tag == b'X' { break }
+		if tag == b'Q' {
+			let sql = match ReadCStringAt(payload, 0, payload.Len()) {
+				.Ok(p) => p.0
+				.Err(_) => ""
+			}
+			let out: List[U8] = []
+			if sql == "BEGIN" {
+				txState = b'T'
+				PushBytes(out, MakeCommandCompleteFrame("BEGIN"))
+			} else if sql == "COMMIT" {
+				txState = b'I'
+				PushBytes(out, MakeCommandCompleteFrame("COMMIT"))
+			} else if sql == "ROLLBACK" {
+				txState = b'I'
+				PushBytes(out, MakeCommandCompleteFrame("ROLLBACK"))
+			} else if sql == "DUP_ERR" {
+				if txState == b'T' {
+					txState = b'E'
+				}
+				PushBytes(out, MakeErrorOrNoticeFrame(b'E', "ERROR", "23505", "duplicate key value violates unique constraint", "Key (id)=(1) already exists.", ""))
+			} else if sql == "SELECT 1" {
+				PushBytes(out, MakeRowDescriptionFrame([ColumnInfo{
+					name: "?column?"
+					tableOid: 0 as I32
+					columnAttrNum: 0 as I16
+					typeOid: OID_INT4
+					typeSize: 4 as I16
+					typeModifier: -1 as I32
+					formatCode: FORMAT_TEXT
+				}]))
+				PushBytes(out, MakeDataRowFrame([.Some(StringToBytes("1"))]))
+				PushBytes(out, MakeCommandCompleteFrame("SELECT 1"))
+			} else {
+				PushBytes(out, MakeRowDescriptionFrame([ColumnInfo{
+					name: "id"
+					tableOid: 0 as I32
+					columnAttrNum: 1 as I16
+					typeOid: OID_INT8
+					typeSize: 8 as I16
+					typeModifier: -1 as I32
+					formatCode: FORMAT_TEXT
+				}, ColumnInfo{
+					name: "name"
+					tableOid: 0 as I32
+					columnAttrNum: 2 as I16
+					typeOid: OID_TEXT
+					typeSize: -1 as I16
+					typeModifier: -1 as I32
+					formatCode: FORMAT_TEXT
+				}, ColumnInfo{
+					name: "opt"
+					tableOid: 0 as I32
+					columnAttrNum: 3 as I16
+					typeOid: OID_TEXT
+					typeSize: -1 as I16
+					typeModifier: -1 as I32
+					formatCode: FORMAT_TEXT
+				}]))
+				PushBytes(out, MakeDataRowFrame([.Some(StringToBytes("101")), .Some(StringToBytes("lin-pg")), .None]))
+				PushBytes(out, MakeCommandCompleteFrame("SELECT 1"))
+			}
+			PushBytes(out, MakeReadyForQueryFrame(txState))
+			MockSend(stream, out)
+		} else if tag == b'P' {
+			PushBytes(pendingReply, MakeSimpleEmptyFrame(b'1'))
+		} else if tag == b'B' {
+			// Extract first bound parameter value for echoing back.
+			lastBoundParam = ""
+			if let .Ok(p1) = ReadCStringAt(payload, 0, payload.Len()) {
+				if let .Ok(p2) = ReadCStringAt(payload, p1.1, payload.Len()) {
+					var pos = p2.1
+					if pos + 2 <= payload.Len() {
+						let nFmt = ReadI16BE(payload, pos) as I64
+						pos += 2 + nFmt * 2
+						if pos + 2 <= payload.Len() {
+							let nParam = ReadI16BE(payload, pos) as I64
+							pos += 2
+							if nParam > 0 && pos + 4 <= payload.Len() {
+								let flen = ReadI32BE(payload, pos) as I64
+								pos += 4
+								if flen >= 0 && pos + flen <= payload.Len() {
+									lastBoundParam = BytesToString(SliceByteList(payload, pos, pos + flen))
+								}
+							}
+						}
+					}
+				}
+			}
+			PushBytes(pendingReply, MakeSimpleEmptyFrame(b'2'))
+		} else if tag == b'D' {
+			if payload.Len() > 0 && payload[0] == b'S' {
+				PushBytes(pendingReply, MakeParamDescFrame([OID_TEXT]))
+			}
+			PushBytes(pendingReply, MakeRowDescriptionFrame([ColumnInfo{
+				name: "echo"
+				tableOid: 0 as I32
+				columnAttrNum: 1 as I16
+				typeOid: OID_TEXT
+				typeSize: -1 as I16
+				typeModifier: -1 as I32
+				formatCode: FORMAT_TEXT
+			}]))
+		} else if tag == b'E' {
+			PushBytes(pendingReply, MakeDataRowFrame([.Some(StringToBytes(lastBoundParam))]))
+			PushBytes(pendingReply, MakeCommandCompleteFrame("SELECT 1"))
+		} else if tag == b'C' {
+			PushBytes(pendingReply, MakeSimpleEmptyFrame(b'3'))
+		} else if tag == b'S' {
+			PushBytes(pendingReply, MakeReadyForQueryFrame(txState))
+			MockSend(stream, pendingReply)
+			pendingReply = []
+		}
+	}
+}
+
+@Test
+fun TestLoopbackAuthModesAndWireProtocol(t: ^testing.Test) {
+	// Test all 4 authentication methods: trust, cleartext, md5, scram-sha-256.
+	let modes: List[String] = ["trust", "cleartext", "md5", "scram"]
+	var mi: I64 = 0
+	for mi < modes.Len() {
+		let mode = modes[mi]
+		var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+			.Ok(l) => l
+			.Err(e) => {
+				t.Fail("listener failed: " + e)
+				return
+			}
+		}
+		let port = listener.Port()
+
+		let srvTask = spawn {
+
+			if let .Ok(s) = listener.Accept() {
+				var srvStream = s
+				MockServeSession(var srvStream, mode, "alice", "s3cret!")
+			}
+			listener.Close()
+			0
+		}
+
+		let cfg = PgConfig.New("127.0.0.1", port, "alice", "s3cret!", "testdb")
+		var conn = match PgConn.Connect(cfg) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail("Connect failed for auth mode " + mode + ": " + e.ToString())
+				_ = srvTask.Join()
+				return
+			}
+		}
+		t.Equal(conn.ServerParam("server_version"), "17.2-mock")
+		t.Equal(conn.processId, 4242 as I32)
+		t.Equal(conn.secretKey, 987654 as I32)
+		t.Assert(conn.TxStatus() == .Idle, "initial TxStatus must be Idle")
+
+		if let .Err(e) = conn.Ping() {
+			t.Fail("Ping failed for mode " + mode + ": " + e.ToString())
+		}
+
+		// Simple Query
+		match conn.Query("SELECT id, name, opt FROM items") {
+			.Ok(res) => {
+				t.Equal(res.rows.Len(), 1)
+				t.Equal(res.rowsAffected, 1)
+				t.Equal(res.commandTag, "SELECT 1")
+				match res.rows[0].GetI64ByName("id") {
+					.Ok(v) => t.Equal(v, 101)
+					.Err(e) => t.Fail(e)
+				}
+				match res.rows[0].GetStringByName("name") {
+					.Ok(v) => t.Equal(v, "lin-pg")
+					.Err(e) => t.Fail(e)
+				}
+				t.Assert(res.rows[0].IsNullByName("opt"), "opt must be NULL")
+			}
+			.Err(e) => t.Fail("Query failed: " + e.ToString())
+		}
+
+		// Extended Query (QueryParams)
+		match conn.QueryParams("SELECT $1", [PgValue.Text("param-hello")]) {
+			.Ok(res) => {
+				t.Equal(res.rows.Len(), 1)
+				match res.rows[0].GetString(0) {
+					.Ok(v) => t.Equal(v, "param-hello")
+					.Err(e) => t.Fail(e)
+				}
+			}
+			.Err(e) => t.Fail("QueryParams failed: " + e.ToString())
+		}
+
+		// Named Prepared Statement lifecycle
+		match conn.Prepare("stmt_echo", "SELECT $1") {
+			.Ok(stmt) => {
+				t.Equal(stmt.name, "stmt_echo")
+				t.Equal(stmt.paramOids.Len(), 1)
+				t.Equal(stmt.paramOids[0], OID_TEXT)
+			}
+			.Err(e) => t.Fail("Prepare failed: " + e.ToString())
+		}
+		match conn.QueryPrepared("stmt_echo", [PgValue.Text("prepared-val")]) {
+			.Ok(res) => {
+				t.Equal(res.rows.Len(), 1)
+				match res.rows[0].GetString(0) {
+					.Ok(v) => t.Equal(v, "prepared-val")
+					.Err(e) => t.Fail(e)
+				}
+			}
+			.Err(e) => t.Fail("QueryPrepared failed: " + e.ToString())
+		}
+		if let .Err(e) = conn.ClosePrepared("stmt_echo") {
+			t.Fail("ClosePrepared failed: " + e.ToString())
+		}
+
+		// Transaction + SQLSTATE 23505 Error Recovery
+		if let .Err(e) = conn.Begin() {
+			t.Fail("Begin failed: " + e.ToString())
+		}
+		t.Assert(conn.TxStatus() == .InTx, "expected TxStatus.InTx after Begin")
+
+		match conn.Exec("DUP_ERR") {
+			.Ok(_) => t.Fail("expected DUP_ERR to fail with 23505")
+			.Err(err) => {
+				t.Equal(err.code, "23505")
+				t.Assert(err.IsUniqueViolation(), "expected IsUniqueViolation()")
+				t.Assert(conn.TxStatus() == .Failed, "expected TxStatus.Failed after error in tx")
+			}
+		}
+
+		if let .Err(e) = conn.Rollback() {
+			t.Fail("Rollback failed: " + e.ToString())
+		}
+		t.Assert(conn.TxStatus() == .Idle, "expected TxStatus.Idle after Rollback")
+
+		// Verify connection remains synchronized after error recovery.
+		if let .Err(e) = conn.Ping() {
+			t.Fail("Ping after error recovery failed: " + e.ToString())
+		}
+
+		conn.Close()
+		t.Assert(conn.IsClosed(), "conn must be marked closed")
+		_ = srvTask.Join()
+		mi += 1
+	}
+}
+
+@Test
+fun TestLoopbackPgPoolLifecycle(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+
+	// Accept 2 connections concurrently for the pool test.
+	let srvTask = spawn {
+		let workers: List[Task[I64]] = []
+		var i: I64 = 0
+		for i < 2 {
+			if let .Ok(s) = listener.Accept() {
+				workers.Push(spawn {
+					var st = s
+					MockServeSession(var st, "trust", "postgres", "")
+					0
+				})
+			}
+			i += 1
+		}
+		var wi: I64 = 0
+		for wi < workers.Len() {
+			_ = workers[wi].Join()
+			wi += 1
+		}
+		listener.Close()
+		0
+	}
+
+	let cfg = PgConfig.New("127.0.0.1", port, "postgres", "", "postgres")
+	var pool = PgPool.New(cfg, 2)
+	t.Equal(pool.MaxConns(), 2)
+	t.Equal(pool.IdleCount(), 0)
+	t.Equal(pool.ActiveCount(), 0)
+
+	// Acquire 2 connections (reaching maxConns=2).
+	var c1 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Acquire 1 failed: " + e.ToString())
+			pool.Close()
+			_ = srvTask.Join()
+			return
+		}
+	}
+	var c2 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Acquire 2 failed: " + e.ToString())
+			pool.Release(c1)
+			pool.Close()
+			_ = srvTask.Join()
+			return
+		}
+	}
+	t.Equal(pool.ActiveCount(), 2)
+	t.Equal(pool.IdleCount(), 0)
+
+	// 3rd acquire must fail because maxConns == 2.
+	if let .Ok(extra) = pool.Acquire() {
+		pool.Release(extra)
+		t.Fail("expected pool exhaustion error at maxConns=2")
+	}
+
+	// Start an uncommitted transaction on c2; Release must automatically ROLLBACK before caching idle!
+	if let .Err(e) = c2.Begin() {
+		t.Fail("c2.Begin failed: " + e.ToString())
+	}
+	t.Assert(c2.TxStatus() == .InTx, "c2 should be InTx")
+
+	pool.Release(c1)
+	pool.Release(c2)
+	t.Equal(pool.ActiveCount(), 0)
+	t.Equal(pool.IdleCount(), 2)
+
+	// Pooled Query / Exec should reuse idle connections without opening a 3rd TCP connection.
+	match pool.Query("SELECT 1") {
+		.Ok(res) => t.Equal(res.rows.Len(), 1)
+		.Err(e) => t.Fail("pool.Query failed: " + e.ToString())
+	}
+	match pool.Exec("SELECT 1") {
+		.Ok(res) => t.Equal(res.commandTag, "SELECT 1")
+		.Err(e) => t.Fail("pool.Exec failed: " + e.ToString())
+	}
+	t.Equal(pool.IdleCount(), 2)
+	t.Equal(pool.ActiveCount(), 0)
+
+	pool.Close()
+	t.Assert(pool.IsClosed(), "pool should be closed")
+	t.Equal(pool.IdleCount(), 0)
+	if let .Ok(c3) = pool.Acquire() {
+		pool.Release(c3)
+		t.Fail("expected Acquire on closed pool to fail")
+	}
+
+	_ = srvTask.Join()
+}
+
+// --- Optional Live PostgreSQL Integration Test (guarded by LIN_PG_TEST_URL) ---
+
+@Test
+fun TestLivePostgresIntegration(t: ^testing.Test) {
+	let url = os.Env("LIN_PG_TEST_URL")
+	if url == "" {
+		t.Skip("set LIN_PG_TEST_URL (e.g. postgres://postgres:secret@127.0.0.1:15432/postgres) to run live PostgreSQL integration tests")
+		return
+	}
+
+	var conn = match PgConn.ConnectUrl(url) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectUrl failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		conn.Close()
+	}
+
+	t.Assert(conn.ServerParam("server_version") != "", "expected non-empty server_version")
+	t.Assert(conn.processId != 0 as I32, "expected non-zero backend processId")
+	t.Assert(conn.TxStatus() == .Idle, "initial TxStatus must be Idle")
+
+	if let .Err(e) = conn.Ping() {
+		t.Fail("Ping failed: " + e.ToString())
+		return
+	}
+
+	// 1. Create a temporary table covering all supported SQL data types.
+	let createSql = "CREATE TEMPORARY TABLE lin_pg_test_items (" + "id BIGSERIAL PRIMARY KEY, " + "code TEXT UNIQUE NOT NULL, " + "active BOOL NOT NULL, " + "qty BIGINT NOT NULL, " + "price DOUBLE PRECISION NOT NULL, " + "payload BYTEA NOT NULL, " + "meta JSONB NOT NULL, " + "note TEXT)"
+	if let .Err(e) = conn.Exec(createSql) {
+		t.Fail("CREATE TABLE failed: " + e.ToString())
+		return
+	}
+
+	// 2. Parameterized Extended INSERT with NULL, BOOL, INT, FLOAT, TEXT, BYTEA, JSONB.
+	let binData: List[U8] = [0x00 as U8, 0x01 as U8, 0x7f as U8, 0x80 as U8, 0xfe as U8, 0xff as U8]
+	let insSql = "INSERT INTO lin_pg_test_items (code, active, qty, price, payload, meta, note) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id"
+	let insParams: List[PgValue] = [PgValue.Text("item-1"), PgValue.Bool(true), PgValue.Int(9001), PgValue.Float(19.75), PgValue.Bytes(binData), PgValue.Json("{\"lang\":\"lin\",\"v\":1}"), PgValue.Null]
+	let insertedId = match conn.QueryParams(insSql, insParams) {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 1)
+			t.Equal(res.rowsAffected, 1)
+			match res.rows[0].GetI64(0) {
+				.Ok(id) => id
+				.Err(e) => {
+					t.Fail(e)
+					0
+				}
+			}
+		}
+		.Err(e) => {
+			t.Fail("INSERT RETURNING failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(insertedId > 0, "insertedId must be positive")
+
+	// 3. Parameterized SELECT verifying every typed PgRow getter & PgValue decoding.
+	match conn.QueryParams("SELECT id, code, active, qty, price, payload, meta, note FROM lin_pg_test_items WHERE id = $1", [PgValue.Int(insertedId)]) {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 1)
+			let row = res.rows[0]
+			match row.GetI64ByName("id") {
+				.Ok(v) => t.Equal(v, insertedId)
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetStringByName("code") {
+				.Ok(v) => t.Equal(v, "item-1")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetBoolByName("active") {
+				.Ok(v) => t.Assert(v, "active must be true")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetI64ByName("qty") {
+				.Ok(v) => t.Equal(v, 9001)
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetF64ByName("price") {
+				.Ok(v) => t.Assert(v > 19.74 && v < 19.76, "price mismatch")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetBytesByName("payload") {
+				.Ok(bs) => t.Assert(BytesEqual(bs, binData), "BYTEA round-trip mismatch")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetValueByName("meta") {
+				.Ok(.Json(j)) => t.Assert(j.Contains("\"lin\""), "JSONB content mismatch: " + j)
+				_ => t.Fail("expected PgValue.Json for meta column")
+			}
+			t.Assert(row.IsNullByName("note"), "note must be NULL")
+		}
+		.Err(e) => t.Fail("SELECT failed: " + e.ToString())
+	}
+
+	// 4. UPDATE and DELETE with rowsAffected checks.
+	match conn.ExecParams("UPDATE lin_pg_test_items SET qty = $1, note = $2 WHERE id = $3", [PgValue.Int(9002), PgValue.Text("updated"), PgValue.Int(insertedId)]) {
+		.Ok(res) => t.Equal(res.rowsAffected, 1)
+		.Err(e) => t.Fail("UPDATE failed: " + e.ToString())
+	}
+
+	// 5. SQLSTATE 23505 unique_violation error handling + connection recovery.
+	match conn.ExecParams(insSql, insParams) {
+		.Ok(_) => t.Fail("expected duplicate unique key insert to fail with SQLSTATE 23505")
+		.Err(err) => {
+			t.Equal(err.code, "23505")
+			t.Assert(err.IsUniqueViolation(), "expected IsUniqueViolation()")
+			t.Assert(err.isServerError, "expected server error")
+		}
+	}
+	t.Assert(conn.TxStatus() == .Idle, "TxStatus must stay Idle after autocommit error")
+
+	// 6. Transactions: ROLLBACK discards changes, COMMIT persists changes, and failed-tx recovery works.
+	if let .Err(e) = conn.Begin() {
+		t.Fail("Begin failed: " + e.ToString())
+	}
+	t.Assert(conn.TxStatus() == .InTx, "expected TxStatus.InTx")
+	if let .Err(e) = conn.ExecParams("INSERT INTO lin_pg_test_items (code, active, qty, price, payload, meta, note) VALUES ($1, $2, $3, $4, $5, $6, $7)", [PgValue.Text("tx-rollback"), PgValue.Bool(false), PgValue.Int(1), PgValue.Float(1.5), PgValue.Bytes([]), PgValue.Json("{}"), PgValue.Text("temp")]) {
+		t.Fail("tx insert failed: " + e.ToString())
+	}
+	if let .Err(e) = conn.Rollback() {
+		t.Fail("Rollback failed: " + e.ToString())
+	}
+	t.Assert(conn.TxStatus() == .Idle, "expected Idle after Rollback")
+
+	match conn.QueryParams("SELECT count(*) FROM lin_pg_test_items WHERE code = $1", [PgValue.Text("tx-rollback")]) {
+		.Ok(res) => {
+			match res.rows[0].GetI64(0) {
+				.Ok(cnt) => t.Equal(cnt, 0)
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("count after rollback failed: " + e.ToString())
+	}
+
+	// Commit transaction
+	if let .Err(e) = conn.Begin() {
+		t.Fail("Begin 2 failed: " + e.ToString())
+	}
+	if let .Err(e) = conn.ExecParams("INSERT INTO lin_pg_test_items (code, active, qty, price, payload, meta, note) VALUES ($1, $2, $3, $4, $5, $6, $7)", [PgValue.Text("tx-commit"), PgValue.Bool(true), PgValue.Int(77), PgValue.Float(2.5), PgValue.Bytes([0x42 as U8]), PgValue.Json("[1,2,3]"), PgValue.Text("committed")]) {
+		t.Fail("tx commit insert failed: " + e.ToString())
+	}
+	if let .Err(e) = conn.Commit() {
+		t.Fail("Commit failed: " + e.ToString())
+	}
+	t.Assert(conn.TxStatus() == .Idle, "expected Idle after Commit")
+
+	// Failed transaction error -> TxStatus.Failed -> Rollback -> TxStatus.Idle
+	if let .Err(e) = conn.Begin() {
+		t.Fail("Begin 3 failed: " + e.ToString())
+	}
+	if let .Ok(_) = conn.Exec("SELECT * FROM definitely_nonexistent_table_xyz") {
+		t.Fail("expected undefined_table error")
+	}
+	t.Assert(conn.TxStatus() == .Failed, "expected TxStatus.Failed after error inside tx")
+	if let .Err(e) = conn.Rollback() {
+		t.Fail("Rollback from Failed tx failed: " + e.ToString())
+	}
+	t.Assert(conn.TxStatus() == .Idle, "expected Idle after Rollback from Failed tx")
+
+	// 7. Named Prepared Statement reuse & ClosePrepared.
+	match conn.Prepare("get_by_code", "SELECT code, qty, note FROM lin_pg_test_items WHERE code = $1") {
+		.Ok(stmt) => {
+			t.Equal(stmt.name, "get_by_code")
+			t.Equal(stmt.paramOids.Len(), 1)
+			t.Equal(stmt.columns.Len(), 3)
+		}
+		.Err(e) => t.Fail("Prepare failed: " + e.ToString())
+	}
+	match conn.QueryPrepared("get_by_code", [PgValue.Text("item-1")]) {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 1)
+			match res.rows[0].GetI64ByName("qty") {
+				.Ok(v) => t.Equal(v, 9002)
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("QueryPrepared 1 failed: " + e.ToString())
+	}
+	match conn.QueryPrepared("get_by_code", [PgValue.Text("tx-commit")]) {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 1)
+			match res.rows[0].GetI64ByName("qty") {
+				.Ok(v) => t.Equal(v, 77)
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("QueryPrepared 2 failed: " + e.ToString())
+	}
+	if let .Err(e) = conn.ClosePrepared("get_by_code") {
+		t.Fail("ClosePrepared failed: " + e.ToString())
+	}
+
+	// ExecPrepared check
+	if let .Err(e) = conn.Prepare("bump_qty", "UPDATE lin_pg_test_items SET qty = qty + $1 WHERE code = $2") {
+		t.Fail("Prepare bump_qty failed: " + e.ToString())
+	}
+	match conn.ExecPrepared("bump_qty", [PgValue.Int(10), PgValue.Text("tx-commit")]) {
+		.Ok(res) => t.Equal(res.rowsAffected, 1)
+		.Err(e) => t.Fail("ExecPrepared failed: " + e.ToString())
+	}
+	if let .Err(e) = conn.ClosePrepared("bump_qty") {
+		t.Fail("ClosePrepared bump_qty failed: " + e.ToString())
+	}
+
+	// Multi-row SELECT check
+	match conn.Query("SELECT code, qty FROM lin_pg_test_items ORDER BY id ASC") {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 2)
+			match res.rows[1].GetI64ByName("qty") {
+				.Ok(v) => t.Equal(v, 87)
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("multi-row SELECT failed: " + e.ToString())
+	}
+
+	// DELETE check
+	match conn.ExecParams("DELETE FROM lin_pg_test_items WHERE code = $1", [PgValue.Text("tx-commit")]) {
+		.Ok(res) => t.Equal(res.rowsAffected, 1)
+		.Err(e) => t.Fail("DELETE failed: " + e.ToString())
+	}
+
+	// 8. PgPool multi-query verification against live Postgres.
+	let poolCfg = match ParseConnUrl(url) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var pool = PgPool.New(poolCfg, 3)
+	defer {
+		pool.Close()
+	}
+	var qi: I64 = 1
+	for qi <= 5 {
+		match pool.QueryParams("SELECT $1::bigint * 10 AS scaled", [PgValue.Int(qi)]) {
+			.Ok(res) => {
+				t.Equal(res.rows.Len(), 1)
+				match res.rows[0].GetI64ByName("scaled") {
+					.Ok(v) => t.Equal(v, qi * 10)
+					.Err(e) => t.Fail(e)
+				}
+			}
+			.Err(e) => t.Fail("pool.QueryParams failed: " + e.ToString())
+		}
+		qi += 1
+	}
+	t.Equal(pool.ActiveCount(), 0)
+	t.Assert(pool.IdleCount() >= 1, "expected at least 1 cached idle connection in pool")
+}

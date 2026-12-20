@@ -1,0 +1,135 @@
+# postgres
+
+Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/linlang-dev/lin) programming language.
+
+## Features
+
+- **100% Pure Lin (`[pure]`) & Zero External Dependencies**: Built strictly on Lin's standard library (`std.hash`, `std.encoding`, `std.strings`, `std.rand`, `std.net`). No C/libpq FFI required.
+- **Full PostgreSQL v3.0 Wire Protocol Codec** (target-independent):
+  - Frontend messages: `StartupMessage`, `CancelRequest`, `SSLRequest`, `PasswordMessage`, `SASLInitialResponse`, `SASLResponse`, `Query`, `Parse`, `Bind`, `Describe`, `Execute`, `Sync`, `Flush`, `Close`, `Terminate`.
+  - Incremental backend message decoder: `Authentication*`, `ParameterStatus`, `BackendKeyData`, `ReadyForQuery`, `RowDescription`, `DataRow`, `CommandComplete`, `EmptyQueryResponse`, `ErrorResponse` / `NoticeResponse` (structured `Severity`, `Code` SQLSTATE, `Message`, `Detail`, `Hint`, etc.), `ParseComplete`, `BindComplete`, `CloseComplete`, `NoData`, `ParameterDescription`, `PortalSuspended`, `NotificationResponse`.
+- **Complete Authentication Support**:
+  - `trust` (`AuthenticationOk`)
+  - `cleartext` (`AuthenticationCleartextPassword`)
+  - `MD5` (pure-Lin RFC 1321 MD5 password hashing)
+  - `SCRAM-SHA-256` (RFC 5802 / RFC 7677 with PBKDF2-HMAC-SHA-256, OS CSPRNG nonces via `std.rand.RandomBytes`, and constant-time server signature verification)
+- **High-Level `std.net` Client (`PgConn`) & Pool (`PgPool`)**:
+  - `PgConfig` & `ParseConnUrl("postgres://user:pass@host:5432/db?...")`
+  - Simple queries (`Exec`, `Query`, `Ping`)
+  - Extended parameterized queries (`QueryParams`, `ExecParams`) and reusable named prepared statements (`Prepare`, `QueryPrepared`, `ExecPrepared`, `ClosePrepared`)
+  - Typed `PgValue` (`Null`, `Bool`, `Int`, `Float`, `Text`, `Bytes`, `Json`) and `PgRow` getters (`GetString`, `GetI64`, `GetF64`, `GetBool`, `GetBytes`, `IsNull`, `GetValue`, `*ByName`, `GetOpt*`) with PostgreSQL hex & escape `BYTEA` decoding
+  - Transactions (`Begin`, `Commit`, `Rollback`, `TxStatus`) and structured SQLSTATE helpers (`IsUniqueViolation`, `IsForeignKeyViolation`, `IsNotNullViolation`, `IsCheckViolation`, `IsSerializationFailure`, `IsDeadlockDetected`)
+  - Bounded connection pool (`PgPool.New`, `Acquire`, `Release`, `Exec`, `Query`, `ExecParams`, `QueryParams`, `Close`) with automatic rollback of uncommitted transactions on release.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/postgres" = "0.1.0"
+```
+
+```bash
+lin fetch
+```
+
+## Quick Start
+
+```lin
+import postgres
+
+fun Run() -> Unit ! postgres.PgError {
+	var conn = try postgres.PgConn.ConnectUrl("postgres://postgres:secret@127.0.0.1:5432/mydb")
+	defer { conn.Close() }
+
+	_ = try conn.Exec("CREATE TABLE IF NOT EXISTS users (id BIGSERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL, active BOOL NOT NULL)")
+
+	// Parameterized extended query ($1, $2)
+	let inserted = try conn.QueryParams(
+		"INSERT INTO users (name, active) VALUES ($1, $2) RETURNING id",
+		[postgres.PgValue.Text("Alice"), postgres.PgValue.Bool(true)],
+	)
+	if inserted.rows.Len() > 0 {
+		if let .Ok(id) = inserted.rows[0].GetI64(0) {
+			Println("Inserted user id: " + I64ToString(id))
+		}
+	}
+
+	// Transactions & SQLSTATE error handling
+	try conn.Begin()
+	match conn.ExecParams("INSERT INTO users (name, active) VALUES ($1, $2)", [postgres.PgValue.Text("Alice"), postgres.PgValue.Bool(true)]) {
+		.Ok(_) => try conn.Commit()
+		.Err(err) => {
+			if err.IsUniqueViolation() {
+				Println("Duplicate user (SQLSTATE 23505): " + err.message)
+			}
+			try conn.Rollback()
+		}
+	}
+
+	// Named prepared statement reuse
+	_ = try conn.Prepare("find_user", "SELECT id, name, active FROM users WHERE name = $1")
+	let res = try conn.QueryPrepared("find_user", [postgres.PgValue.Text("Alice")])
+	if res.rows.Len() > 0 {
+		if let .Ok(name) = res.rows[0].GetStringByName("name") {
+			Println("Found: " + name)
+		}
+	}
+	try conn.ClosePrepared("find_user")
+	.Ok(.())
+}
+
+pub fun Main() -> I64 {
+	match Run() {
+		.Ok(_) => 0
+		.Err(e) => {
+			Println(e.ToString())
+			1
+		}
+	}
+}
+```
+
+### Connection Pooling
+
+```lin
+import postgres
+
+fun PoolExample() -> Unit ! postgres.PgError {
+	let cfg = postgres.PgConfig.New("127.0.0.1", 5432, "postgres", "secret", "mydb")
+	var pool = postgres.PgPool.New(cfg, 8)
+	defer { pool.Close() }
+
+	let res = try pool.QueryParams("SELECT $1::bigint + $2::bigint AS total", [postgres.PgValue.Int(20), postgres.PgValue.Int(22)])
+	if res.rows.Len() > 0 {
+		if let .Ok(total) = res.rows[0].GetI64ByName("total") {
+			Println("Total: " + I64ToString(total))
+		}
+	}
+	.Ok(.())
+}
+```
+
+## Testing
+
+Default unit and loopback wire-protocol tests run completely offline:
+
+```bash
+lin test --no-cache
+```
+
+To also run the live PostgreSQL integration test suite (e.g., against PostgreSQL 17 with SCRAM-SHA-256):
+
+```bash
+docker run --rm -d --name pg17-test -p 15432:5432 \
+  -e POSTGRES_PASSWORD=secret \
+  -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+  postgres:17-alpine
+
+LIN_PG_TEST_URL="postgres://postgres:secret@127.0.0.1:15432/postgres" lin test --no-cache -v
+
+docker stop pg17-test
+```
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

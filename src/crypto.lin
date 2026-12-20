@@ -1,0 +1,496 @@
+//! Pure-Lin cryptographic primitives for PostgreSQL authentication:
+//! RFC 1321 MD5, RFC 2104 HMAC-SHA-256, RFC 2898 PBKDF2-HMAC-SHA-256,
+//! and RFC 5802 / RFC 7677 SCRAM-SHA-256 client authentication state machine.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+import std.encoding
+import std.hash
+
+// --- Byte & String Conversion Helpers ---
+
+/// Converts a `String` into a fresh `List[U8]` containing its raw bytes.
+pub fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+/// Converts a `List[U8]` into a `String` preserving all raw bytes.
+pub fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		sb.AppendByte(bytes[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Returns a shallow copy of `bytes`.
+pub fun CloneBytes(bytes: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < bytes.Len() {
+		out.Push(bytes[i])
+		i += 1
+	}
+	out
+}
+
+/// Encodes `bytes` into a lowercase hexadecimal string.
+pub fun BytesToHex(bytes: List[U8]) -> String {
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let v = bytes[i] as I64
+		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+		sb.AppendByte(hex.ByteAt(v & 15))
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Decodes a hexadecimal string into raw bytes.
+pub fun HexToBytes(s: String) -> List[U8] ! String {
+	let raw = try encoding.HexDecode(s)
+	.Ok(StringToBytes(raw))
+}
+
+/// Encodes raw bytes using standard Base64 with `=` padding.
+pub fun Base64EncodeBytes(bytes: List[U8]) -> String {
+	encoding.Base64Encode(BytesToString(bytes))
+}
+
+/// Decodes a standard Base64 string into raw bytes.
+pub fun Base64DecodeBytes(s: String) -> List[U8] ! String {
+	let raw = try encoding.Base64Decode(s)
+	.Ok(StringToBytes(raw))
+}
+
+/// Compares two byte lists in constant time (with respect to contents when lengths match).
+pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var diff: U8 = 0 as U8
+	var i: I64 = 0
+	for i < a.Len() {
+		diff = diff | a[i] ^ b[i]
+		i += 1
+	}
+	diff == 0 as U8
+}
+
+/// Compares two byte lists for equality.
+pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
+	ConstantTimeEqual(a, b)
+}
+
+// --- Pure-Lin RFC 1321 MD5 ---
+
+fun Md5Rotl32(x: U32, n: U32) -> U32 {
+	x << n | x >> 32 as U32 - n
+}
+
+/// Computes the 16-byte RFC 1321 MD5 digest of `data`.
+pub fun Md5Bytes(data: List[U8]) -> List[U8] {
+	let shifts: List[U32] = [7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32]
+	let k: List[U32] = [0xd76aa478 as U32, 0xe8c7b756 as U32, 0x242070db as U32, 0xc1bdceee as U32, 0xf57c0faf as U32, 0x4787c62a as U32, 0xa8304613 as U32, 0xfd469501 as U32, 0x698098d8 as U32, 0x8b44f7af as U32, 0xffff5bb1 as U32, 0x895cd7be as U32, 0x6b901122 as U32, 0xfd987193 as U32, 0xa679438e as U32, 0x49b40821 as U32, 0xf61e2562 as U32, 0xc040b340 as U32, 0x265e5a51 as U32, 0xe9b6c7aa as U32, 0xd62f105d as U32, 0x02441453 as U32, 0xd8a1e681 as U32, 0xe7d3fbc8 as U32, 0x21e1cde6 as U32, 0xc33707d6 as U32, 0xf4d50d87 as U32, 0x455a14ed as U32, 0xa9e3e905 as U32, 0xfcefa3f8 as U32, 0x676f02d9 as U32, 0x8d2a4c8a as U32, 0xfffa3942 as U32, 0x8771f681 as U32, 0x6d9d6122 as U32, 0xfde5380c as U32, 0xa4beea44 as U32, 0x4bdecfa9 as U32, 0xf6bb4b60 as U32, 0xbebfbc70 as U32, 0x289b7ec6 as U32, 0xeaa127fa as U32, 0xd4ef3085 as U32, 0x04881d05 as U32, 0xd9d4d039 as U32, 0xe6db99e5 as U32, 0x1fa27cf8 as U32, 0xc4ac5665 as U32, 0xf4292244 as U32, 0x432aff97 as U32, 0xab9423a7 as U32, 0xfc93a039 as U32, 0x655b59c3 as U32, 0x8f0ccc92 as U32, 0xffeff47d as U32, 0x85845dd1 as U32, 0x6fa87e4f as U32, 0xfe2ce6e0 as U32, 0xa3014314 as U32, 0x4e0811a1 as U32, 0xf7537e82 as U32, 0xbd3af235 as U32, 0x2ad7d2bb as U32, 0xeb86d391 as U32]
+
+	let msg = CloneBytes(data)
+	let bitLen = data.Len() as U64 * 8 as U64
+	msg.Push(0x80 as U8)
+	for msg.Len() % 64 != 56 {
+		msg.Push(0 as U8)
+	}
+	var sh: I64 = 0
+	for sh < 64 {
+		msg.Push((bitLen >> sh as U64 & 0xFF as U64) as U8)
+		sh += 8
+	}
+
+	var a0: U32 = 0x67452301 as U32
+	var b0: U32 = 0xefcdab89 as U32
+	var c0: U32 = 0x98badcfe as U32
+	var d0: U32 = 0x10325476 as U32
+
+	let m: List[U32] = []
+	var mi: I64 = 0
+	for mi < 16 {
+		m.Push(0 as U32)
+		mi += 1
+	}
+
+	let mask32: U32 = 0xFFFFFFFF as U32
+	var off: I64 = 0
+	for off < msg.Len() {
+		var j: I64 = 0
+		for j < 16 {
+			let w0 = msg[off + j * 4] as U32
+			let w1 = msg[off + j * 4 + 1] as U32
+			let w2 = msg[off + j * 4 + 2] as U32
+			let w3 = msg[off + j * 4 + 3] as U32
+			m.Set(j, w0 | w1 << 8 | w2 << 16 | w3 << 24)
+			j += 1
+		}
+
+		var a = a0
+		var b = b0
+		var c = c0
+		var d = d0
+
+		var i: I64 = 0
+		for i < 64 {
+			var f: U32 = 0 as U32
+			var g: I64 = 0
+			if i < 16 {
+				f = b & c | (b ^ mask32) & d
+				g = i
+			} else if i < 32 {
+				f = d & b | (d ^ mask32) & c
+				g = (5 * i + 1) % 16
+			} else if i < 48 {
+				f = b ^ c ^ d
+				g = (3 * i + 5) % 16
+			} else {
+				f = c ^ (b | d ^ mask32)
+				g = 7 * i % 16
+			}
+			let tmp = d
+			d = c
+			c = b
+			b = b + Md5Rotl32(a + f + k[i] + m[g], shifts[i])
+			a = tmp
+			i += 1
+		}
+
+		a0 = a0 + a
+		b0 = b0 + b
+		c0 = c0 + c
+		d0 = d0 + d
+		off += 64
+	}
+
+	let out: List[U8] = []
+	let words = [a0, b0, c0, d0]
+	for w in words {
+		out.Push((w & 0xFF as U32) as U8)
+		out.Push((w >> 8 & 0xFF as U32) as U8)
+		out.Push((w >> 16 & 0xFF as U32) as U8)
+		out.Push((w >> 24 & 0xFF as U32) as U8)
+	}
+	out
+}
+
+/// Computes the 32-character lowercase hexadecimal RFC 1321 MD5 digest of `data`.
+pub fun Md5Hex(data: String) -> String {
+	BytesToHex(Md5Bytes(StringToBytes(data)))
+}
+
+/// Computes the PostgreSQL `AuthenticationMD5Password` response: `"md5" + md5(md5(password + user) + salt)`.
+pub fun ComputeMd5Password(user: String, password: String, salt: List[U8]) -> String ! String {
+	if salt.Len() != 4 {
+		return .Err("postgres: MD5 authentication salt must be exactly 4 bytes")
+	}
+	let innerHex = Md5Hex(password + user)
+	let buf = StringToBytes(innerHex)
+	var i: I64 = 0
+	for i < 4 {
+		buf.Push(salt[i])
+		i += 1
+	}
+	.Ok("md5" + BytesToHex(Md5Bytes(buf)))
+}
+
+// --- Pure-Lin RFC 2104 HMAC-SHA-256 & RFC 2898 PBKDF2-HMAC-SHA-256 ---
+
+/// Computes the 32-byte SHA-256 digest of raw bytes using `std.hash.Sha256Bytes`.
+pub fun Sha256OfBytes(data: List[U8]) -> List[U8] {
+	hash.Sha256Bytes(BytesToString(data))
+}
+
+/// Computes the 32-byte RFC 2104 HMAC-SHA-256 of `msg` using raw `key` bytes.
+pub fun HmacSha256Bytes(key: List[U8], msg: List[U8]) -> List[U8] {
+	let blockSize: I64 = 64
+	var kPrime: List[U8] = []
+	if key.Len() > blockSize {
+		kPrime = Sha256OfBytes(key)
+	} else {
+		var ki: I64 = 0
+		for ki < key.Len() {
+			kPrime.Push(key[ki])
+			ki += 1
+		}
+	}
+	for kPrime.Len() < blockSize {
+		kPrime.Push(0 as U8)
+	}
+
+	let inner = StringBuilder.New()
+	var i: I64 = 0
+	for i < blockSize {
+		inner.AppendByte(kPrime[i] ^ 0x36 as U8)
+		i += 1
+	}
+	var mi: I64 = 0
+	for mi < msg.Len() {
+		inner.AppendByte(msg[mi])
+		mi += 1
+	}
+	let innerHash = hash.Sha256Bytes(inner.Build())
+
+	let outer = StringBuilder.New()
+	i = 0
+	for i < blockSize {
+		outer.AppendByte(kPrime[i] ^ 0x5c as U8)
+		i += 1
+	}
+	var hi: I64 = 0
+	for hi < innerHash.Len() {
+		outer.AppendByte(innerHash[hi])
+		hi += 1
+	}
+	hash.Sha256Bytes(outer.Build())
+}
+
+/// Computes the 64-character lowercase hex HMAC-SHA-256 digest.
+pub fun HmacSha256Hex(key: List[U8], msg: List[U8]) -> String {
+	BytesToHex(HmacSha256Bytes(key, msg))
+}
+
+/// Derives `dkLen` bytes via RFC 2898 PBKDF2-HMAC-SHA-256 (`iterations >= 1`).
+pub fun Pbkdf2HmacSha256(password: List[U8], salt: List[U8], iterations: I64, dkLen: I64) -> List[U8] ! String {
+	if iterations <= 0 {
+		return .Err("postgres: PBKDF2 iteration count must be >= 1")
+	}
+	if dkLen < 0 { return .Err("postgres: PBKDF2 dkLen must be >= 0") }
+	let out: List[U8] = []
+	if dkLen == 0 { return .Ok(out) }
+
+	let numBlocks = (dkLen + 31) / 32
+	var blk: I64 = 1
+	for blk <= numBlocks {
+		let saltBlk = CloneBytes(salt)
+		saltBlk.Push((blk >> 24 & 0xFF) as U8)
+		saltBlk.Push((blk >> 16 & 0xFF) as U8)
+		saltBlk.Push((blk >> 8 & 0xFF) as U8)
+		saltBlk.Push((blk & 0xFF) as U8)
+
+		var u = HmacSha256Bytes(password, saltBlk)
+		let t = CloneBytes(u)
+		var iter: I64 = 1
+		for iter < iterations {
+			u = HmacSha256Bytes(password, u)
+			var j: I64 = 0
+			for j < 32 {
+				t.Set(j, t[j] ^ u[j])
+				j += 1
+			}
+			iter += 1
+		}
+		var k: I64 = 0
+		for k < 32 && out.Len() < dkLen {
+			out.Push(t[k])
+			k += 1
+		}
+		blk += 1
+	}
+	.Ok(out)
+}
+
+// --- Pure-Lin RFC 5802 / RFC 7677 SCRAM-SHA-256 Client State Machine ---
+
+fun ScramEscapeUsername(user: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < user.Len() {
+		let b = user.ByteAt(i)
+		if b == b'=' {
+			sb.Append("=3D")
+		} else if b == b',' {
+			sb.Append("=2C")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ParsePositiveIntStrict(s: String) -> ?I64 {
+	if s.Len() == 0 { return .None }
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' { return .None }
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun SplitComma(s: String) -> List[String] {
+	let out: List[String] = []
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= s.Len() {
+		if i == s.Len() || s.ByteAt(i) == b',' {
+			out.Push(s.Slice(start, i))
+			start = i + 1
+		}
+		i += 1
+	}
+	out
+}
+
+/// Stateful RFC 5802 / RFC 7677 SCRAM-SHA-256 client authenticator.
+pub struct ScramClient {
+	user: String
+	password: String
+	clientNonce: String
+	clientFirstBare: String
+	expectedServerSig: List[U8]
+	hasExpectedSig: Bool
+}
+
+def ScramClient {
+	/// Creates a SCRAM-SHA-256 client with an explicit `user`, `password`, and `clientNonce`.
+	///
+	/// Pass `user = ""` for standard PostgreSQL logins (where the username is already sent in `StartupMessage`),
+	/// or a non-empty `user` when matching RFC 7677 test vectors.
+	pub fun NewWithUser(user: String, password: String, clientNonce: String) -> ScramClient {
+		let bare = "n=" + ScramEscapeUsername(user) + ",r=" + clientNonce
+		let empty: List[U8] = []
+		ScramClient{
+			user: user
+			password: password
+			clientNonce: clientNonce
+			clientFirstBare: bare
+			expectedServerSig: empty
+			hasExpectedSig: false
+		}
+	}
+
+	/// Creates a SCRAM-SHA-256 client for PostgreSQL (`n=` empty authzid/user) with `password` and `clientNonce`.
+
+	pub fun New(password: String, clientNonce: String) -> ScramClient {
+		ScramClient.NewWithUser("", password, clientNonce)
+	}
+
+	/// Returns the SCRAM `client-first-message` (`n,,n=<user>,r=<clientNonce>`).
+
+	pub fun ClientFirstMessage(self) -> String {
+		"n,," + self.clientFirstBare
+	}
+
+	/// Processes the server's `server-first-message` (`r=...,s=...,i=...`), computes and stores
+	/// the expected server signature, and returns the `client-final-message`.
+
+	pub fun ProcessServerFirst(var self, serverFirst: String) -> String ! String {
+		let parts = SplitComma(serverFirst)
+		var serverNonce = ""
+		var saltB64 = ""
+		var iterStr = ""
+		var hasR = false
+		var hasS = false
+		var hasI = false
+
+		var pi: I64 = 0
+		for pi < parts.Len() {
+			let p = parts[pi]
+			if p.Len() >= 2 && p.ByteAt(1) == b'=' {
+				let k = p.ByteAt(0)
+				let v = p.Slice(2, p.Len())
+				if k == b'r' {
+					serverNonce = v
+					hasR = true
+				} else if k == b's' {
+					saltB64 = v
+					hasS = true
+				} else if k == b'i' {
+					iterStr = v
+					hasI = true
+				}
+			}
+			pi += 1
+		}
+
+		if !hasR || !hasS || !hasI {
+			return .Err("scram: malformed server-first-message (missing r=, s=, or i=)")
+		}
+		if !serverNonce.StartsWith(self.clientNonce) || serverNonce.Len() <= self.clientNonce.Len() {
+			return .Err("scram: server nonce does not extend client nonce")
+		}
+		let iterations = match ParsePositiveIntStrict(iterStr) {
+			.Some(n) => n
+			.None => return .Err("scram: invalid iteration count in server-first-message")
+		}
+		if iterations < 1 || iterations > 10000000 {
+			return .Err("scram: iteration count out of safe bounds")
+		}
+		let salt = try Base64DecodeBytes(saltB64)
+
+		let saltedPassword = try Pbkdf2HmacSha256(StringToBytes(self.password), salt, iterations, 32)
+		let clientKey = HmacSha256Bytes(saltedPassword, StringToBytes("Client Key"))
+		let storedKey = Sha256OfBytes(clientKey)
+
+		// "biws" is Base64("n,,") — no channel binding.
+		let clientFinalWithoutProof = "c=biws,r=" + serverNonce
+		let authMessage = self.clientFirstBare + "," + serverFirst + "," + clientFinalWithoutProof
+		let authMsgBytes = StringToBytes(authMessage)
+
+		let clientSignature = HmacSha256Bytes(storedKey, authMsgBytes)
+		let clientProof: List[U8] = []
+		var xi: I64 = 0
+		for xi < 32 {
+			clientProof.Push(clientKey[xi] ^ clientSignature[xi])
+			xi += 1
+		}
+
+		let serverKey = HmacSha256Bytes(saltedPassword, StringToBytes("Server Key"))
+		self.expectedServerSig = HmacSha256Bytes(serverKey, authMsgBytes)
+		self.hasExpectedSig = true
+
+		.Ok(clientFinalWithoutProof + ",p=" + Base64EncodeBytes(clientProof))
+	}
+
+	/// Verifies the server's `server-final-message` (`v=<base64-server-signature>`) in constant time.
+
+	pub fun VerifyServerFinal(self, serverFinal: String) -> Unit ! String {
+		if !self.hasExpectedSig {
+			return .Err("scram: ProcessServerFirst must be called before VerifyServerFinal")
+		}
+		let parts = SplitComma(serverFinal)
+		var sigB64 = ""
+		var hasV = false
+		var pi: I64 = 0
+		for pi < parts.Len() {
+			let p = parts[pi]
+			if p.Len() >= 2 && p.ByteAt(1) == b'=' {
+				let k = p.ByteAt(0)
+				let v = p.Slice(2, p.Len())
+				if k == b'e' {
+					return .Err("scram: server returned authentication error: " + v)
+				}
+				if k == b'v' {
+					sigB64 = v
+					hasV = true
+				}
+			}
+			pi += 1
+		}
+		if !hasV {
+			return .Err("scram: missing server verifier (v=) in server-final-message")
+		}
+		let serverSig = try Base64DecodeBytes(sigB64)
+		if !ConstantTimeEqual(serverSig, self.expectedServerSig) {
+			return .Err("scram: server signature verification failed")
+		}
+		.Ok(.())
+	}
+}
