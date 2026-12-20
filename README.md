@@ -25,7 +25,7 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
 
 ```toml
 [dependencies]
-"lin-community/postgres" = "0.1.2"
+"lin-community/postgres" = "0.1.3"
 ```
 
 ```bash
