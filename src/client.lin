@@ -394,11 +394,7 @@ def PgConn {
 						self.ForceClose()
 						return .Err(PgError.Client("postgres: unexpected EOF from server"))
 					}
-					var i: I64 = 0
-					for i < chunk.Len() {
-						self.readBuf.Push(chunk.ByteAt(i))
-						i += 1
-					}
+					AppendStringBytes(self.readBuf, chunk)
 				}
 			}
 		}

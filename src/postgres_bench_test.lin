@@ -1,6 +1,17 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.net
 import std.testing
+
+fun BenchMakeBytes(count: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < count {
+		out.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
 
 @Bench
 fun BenchDecodeDataRowStream(b: ^testing.Bench) {
@@ -60,4 +71,149 @@ fun BenchPgRowGetByName(b: ^testing.Bench) {
 		}
 		b.Keep(totalLen)
 	})
+}
+
+@Bench
+fun BenchEncodeExtendedQuery(b: ^testing.Bench) {
+	let params: List[PgValue] = [PgValue.Text("alice@example.com"), PgValue.Int(1234567890), PgValue.Null, PgValue.Bool(true)]
+	let sql = "SELECT id, email, created_at FROM users WHERE email = $1 AND id = $2 AND note IS NOT DISTINCT FROM $3 AND active = $4"
+	let probe = BuildExtendedQuery("stmt1", sql, params, true, true)
+	b.SetBytes(probe.Len())
+	b.Iter(() => {
+		let wire = BuildExtendedQuery("stmt1", sql, params, true, true)
+		b.Keep(wire.Len())
+	})
+}
+
+@Bench
+fun BenchEncodeQueryLarge64KB(b: ^testing.Bench) {
+	let sb = StringBuilder.New()
+	sb.Append("SELECT id, payload FROM events WHERE id IN (")
+	var i: I64 = 0
+	for i < 4000 {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.AppendI64(i)
+		i += 1
+	}
+	sb.Append(")")
+	let sql = sb.Build()
+	let probe = EncodeQuery(sql)
+	b.SetBytes(probe.Len())
+	b.Iter(() => {
+		let wire = EncodeQuery(sql)
+		b.Keep(wire.Len())
+	})
+}
+
+@Bench
+fun BenchDecodeDataRow64KB(b: ^testing.Bench) {
+	let payload = BenchMakeBytes(65536)
+	let fields: List[?List[U8]] = [.Some(payload)]
+	let frame = MakeDataRowFrame(fields)
+	b.SetBytes(frame.Len())
+	b.Iter(() => {
+		match DecodeBackendMessage(frame, 0) {
+			.Ok(.Some(pair)) => {
+				match pair.0 {
+					.DataRow(cols) => b.Keep(cols.Len() as U64)
+					_ => b.Keep(0)
+				}
+			}
+			_ => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(_) => return
+	}
+	let port = listener.Port()
+	let srvDone = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = srvDone <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(10000)
+		srv.SetWriteTimeoutMs(10000)
+		var ok = true
+		for {
+			match srv.Recv(65536) {
+				.Ok(chunk) => {
+					if chunk.Len() == 0 { break }
+					var sent: I64 = 0
+					for sent < chunk.Len() {
+						match srv.Send(chunk.Slice(sent, chunk.Len())) {
+							.Ok(n) => {
+								if n <= 0 {
+									ok = false
+									break
+								}
+								sent += n
+							}
+							.Err(_) => {
+								ok = false
+								break
+							}
+						}
+					}
+					if !ok { break }
+				}
+				.Err(_) => break
+			}
+		}
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = srvDone <- (if ok { "ok" } else { "err" })
+	}
+	var stream = match net.TcpStream.Connect("127.0.0.1", port) {
+		.Ok(s) => s
+		.Err(_) => {
+			let l0 = listener
+			var l = l0
+			l.Close()
+			return
+		}
+	}
+	stream.SetReadTimeoutMs(10000)
+	stream.SetWriteTimeoutMs(10000)
+	let payload = BenchMakeBytes(65536)
+	let fields: List[?List[U8]] = [.Some(payload)]
+	let frame = MakeDataRowFrame(fields)
+	let frameLen = frame.Len()
+	b.SetBytes(frameLen)
+	b.Iter(() => {
+		match SendAllWire(stream, frame) {
+			.Ok(_) => {}
+			.Err(_) => {
+				b.Keep(0)
+				return
+			}
+		}
+		var got: I64 = 0
+		for got < frameLen {
+			match stream.Recv(65536) {
+				.Ok(chunk) => {
+					if chunk.Len() == 0 { break }
+					got += chunk.Len()
+				}
+				.Err(_) => break
+			}
+		}
+		b.Keep(got as U64)
+	})
+	stream.Close()
+	let res = <-srvDone ?? ""
+	if res == "ok" {
+		b.Keep(1)
+	}
 }

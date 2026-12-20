@@ -101,21 +101,40 @@ fun PushCStringChecked(buf: List[U8], s: String, fieldName: String) -> Unit ! St
 	.Ok(.())
 }
 
-fun PushCString(buf: List[U8], s: String) {
+/// Appends all bytes of `s` to `buf`.
+///
+/// WORKAROUND(lin): std `List[T]` has no bulk append/preallocation API yet
+/// (see `LIN_ISSUES.md` ISSUE-019), so the bytes are appended in a tight loop.
+/// Replace with a bulk list append once std exposes one.
+fun AppendStringBytes(buf: List[U8], s: String) {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
 	var i: I64 = 0
-	for i < s.Len() {
-		buf.Push(s.ByteAt(i))
+	for i < n {
+		buf.Push(bytes[i])
 		i += 1
 	}
+}
+
+/// Appends all bytes of `src` to `buf`.
+///
+/// WORKAROUND(lin): see `LIN_ISSUES.md` ISSUE-019 (no std `List[T]` bulk append).
+fun AppendBytes(buf: List[U8], src: List[U8]) {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		buf.Push(src[i])
+		i += 1
+	}
+}
+
+fun PushCString(buf: List[U8], s: String) {
+	AppendStringBytes(buf, s)
 	buf.Push(0 as U8)
 }
 
 fun PushBytes(buf: List[U8], src: List[U8]) {
-	var i: I64 = 0
-	for i < src.Len() {
-		buf.Push(src[i])
-		i += 1
-	}
+	AppendBytes(buf, src)
 }
 
 fun ReadI16BE(buf: List[U8], off: I64) -> I16 {
@@ -149,6 +168,9 @@ fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! 
 	.Err("postgres: unterminated C-string in wire message")
 }
 
+/// Returns a fresh copy of `buf[start..end)`.
+///
+/// WORKAROUND(lin): see `LIN_ISSUES.md` ISSUE-019 (no std `List[T]` bulk copy/prealloc).
 fun SliceByteList(buf: List[U8], start: I64, end: I64) -> List[U8] {
 	let out: List[U8] = []
 	var i = if start < 0 { 0 } else { start }
@@ -160,12 +182,27 @@ fun SliceByteList(buf: List[U8], start: I64, end: I64) -> List[U8] {
 	out
 }
 
-fun FrameMessage(tag: U8, body: List[U8]) -> List[U8] {
-	let out: List[U8] = []
-	out.Push(tag)
-	PushI32BE(out, (body.Len() + 4) as I32)
-	PushBytes(out, body)
+/// Starts a tagged backend/frontend frame with a 5-byte placeholder header.
+/// Call `FinishFramedMessage` after appending body bytes to patch the length in place.
+fun BeginFramedMessage(tag: U8) -> List[U8] {
+	let out: List[U8] = [tag, 0 as U8, 0 as U8, 0 as U8, 0 as U8]
 	out
+}
+
+/// Patches the big-endian length (body length + 4) of a frame started by `BeginFramedMessage`.
+fun FinishFramedMessage(var out: List[U8]) -> List[U8] {
+	let bodyLen = out.Len() - 1
+	out.Set(1, (bodyLen >> 24 & 0xFF) as U8)
+	out.Set(2, (bodyLen >> 16 & 0xFF) as U8)
+	out.Set(3, (bodyLen >> 8 & 0xFF) as U8)
+	out.Set(4, (bodyLen & 0xFF) as U8)
+	out
+}
+
+fun FrameMessage(tag: U8, body: List[U8]) -> List[U8] {
+	var out = BeginFramedMessage(tag)
+	AppendBytes(out, body)
+	FinishFramedMessage(var out)
 }
 
 // --- Connection Configuration & URL Parser ---
@@ -1287,23 +1324,24 @@ pub fun ParseCommandTagRowsAffected(tag: String) -> I64 {
 
 /// Encodes a PostgreSQL v3.0 `StartupMessage` (no leading type tag).
 pub fun EncodeStartupMessage(params: Map[String, String]) -> List[U8] {
-	let body: List[U8] = []
-	PushI32BE(body, PG_PROTOCOL_V3)
+	let out: List[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8]
+	PushI32BE(out, PG_PROTOCOL_V3)
 	var keys = params.Keys()
 	keys.Sort()
 	var i: I64 = 0
 	for i < keys.Len() {
 		let k = keys[i]
 		let v = params.GetOr(k, "")
-		PushCString(body, k)
-		PushCString(body, v)
+		PushCString(out, k)
+		PushCString(out, v)
 		i += 1
 	}
-	body.Push(0 as U8)
-
-	let out: List[U8] = []
-	PushI32BE(out, (body.Len() + 4) as I32)
-	PushBytes(out, body)
+	out.Push(0 as U8)
+	let totalLen = out.Len()
+	out.Set(0, (totalLen >> 24 & 0xFF) as U8)
+	out.Set(1, (totalLen >> 16 & 0xFF) as U8)
+	out.Set(2, (totalLen >> 8 & 0xFF) as U8)
+	out.Set(3, (totalLen & 0xFF) as U8)
 	out
 }
 
@@ -1327,92 +1365,94 @@ pub fun EncodeSslRequest() -> List[U8] {
 
 /// Encodes a `PasswordMessage` (`'p'`) for cleartext or MD5 authentication.
 pub fun EncodePasswordMessage(password: String) -> List[U8] {
-	let body: List[U8] = []
-	PushCString(body, password)
-	FrameMessage(b'p', body)
+	var out = BeginFramedMessage(b'p')
+	PushCString(out, password)
+	FinishFramedMessage(var out)
 }
 
 /// Encodes a `SASLInitialResponse` (`'p'`) message for SCRAM-SHA-256 startup.
 pub fun EncodeSaslInitialResponse(mechanism: String, initialResponse: List[U8]) -> List[U8] {
-	let body: List[U8] = []
-	PushCString(body, mechanism)
+	var out = BeginFramedMessage(b'p')
+	PushCString(out, mechanism)
 	if initialResponse.Len() == 0 {
-		PushI32BE(body, -1 as I32)
+		PushI32BE(out, -1 as I32)
 	} else {
-		PushI32BE(body, initialResponse.Len() as I32)
-		PushBytes(body, initialResponse)
+		PushI32BE(out, initialResponse.Len() as I32)
+		PushBytes(out, initialResponse)
 	}
-	FrameMessage(b'p', body)
+	FinishFramedMessage(var out)
 }
 
 /// Encodes a `SASLResponse` (`'p'`) message (raw SASL challenge response bytes, not null-terminated).
 pub fun EncodeSaslResponse(data: List[U8]) -> List[U8] {
-	FrameMessage(b'p', data)
+	var out = BeginFramedMessage(b'p')
+	PushBytes(out, data)
+	FinishFramedMessage(var out)
 }
 
 /// Encodes a Simple Query (`'Q'`) message.
 pub fun EncodeQuery(sql: String) -> List[U8] {
-	let body: List[U8] = []
-	PushCString(body, sql)
-	FrameMessage(b'Q', body)
+	var out = BeginFramedMessage(b'Q')
+	PushCString(out, sql)
+	FinishFramedMessage(var out)
 }
 
 /// Encodes an Extended Query `Parse` (`'P'`) message.
 pub fun EncodeParse(stmtName: String, sql: String, paramOids: List[I32]) -> List[U8] {
-	let body: List[U8] = []
-	PushCString(body, stmtName)
-	PushCString(body, sql)
-	PushI16BE(body, paramOids.Len() as I16)
+	var out = BeginFramedMessage(b'P')
+	PushCString(out, stmtName)
+	PushCString(out, sql)
+	PushI16BE(out, paramOids.Len() as I16)
 	var i: I64 = 0
 	for i < paramOids.Len() {
-		PushI32BE(body, paramOids[i])
+		PushI32BE(out, paramOids[i])
 		i += 1
 	}
-	FrameMessage(b'P', body)
+	FinishFramedMessage(var out)
 }
 
 /// Encodes an Extended Query `Bind` (`'B'`) message.
 pub fun EncodeBind(portalName: String, stmtName: String, paramFormats: List[I16], params: List[?List[U8]], resultFormats: List[I16]) -> List[U8] {
-	let body: List[U8] = []
-	PushCString(body, portalName)
-	PushCString(body, stmtName)
+	var out = BeginFramedMessage(b'B')
+	PushCString(out, portalName)
+	PushCString(out, stmtName)
 
-	PushI16BE(body, paramFormats.Len() as I16)
+	PushI16BE(out, paramFormats.Len() as I16)
 	var fi: I64 = 0
 	for fi < paramFormats.Len() {
-		PushI16BE(body, paramFormats[fi])
+		PushI16BE(out, paramFormats[fi])
 		fi += 1
 	}
 
-	PushI16BE(body, params.Len() as I16)
+	PushI16BE(out, params.Len() as I16)
 	var pi: I64 = 0
 	for pi < params.Len() {
 		match params[pi] {
-			.None => PushI32BE(body, -1 as I32)
+			.None => PushI32BE(out, -1 as I32)
 			.Some(bs) => {
-				PushI32BE(body, bs.Len() as I32)
-				PushBytes(body, bs)
+				PushI32BE(out, bs.Len() as I32)
+				PushBytes(out, bs)
 			}
 		}
 		pi += 1
 	}
 
-	PushI16BE(body, resultFormats.Len() as I16)
+	PushI16BE(out, resultFormats.Len() as I16)
 	var ri: I64 = 0
 	for ri < resultFormats.Len() {
-		PushI16BE(body, resultFormats[ri])
+		PushI16BE(out, resultFormats[ri])
 		ri += 1
 	}
 
-	FrameMessage(b'B', body)
+	FinishFramedMessage(var out)
 }
 
 /// Encodes a `Describe` (`'D'`) message (`kind` must be `b'S'` for statement or `b'P'` for portal).
 pub fun EncodeDescribe(kind: U8, name: String) -> List[U8] {
-	let body: List[U8] = []
-	body.Push(kind)
-	PushCString(body, name)
-	FrameMessage(b'D', body)
+	var out = BeginFramedMessage(b'D')
+	out.Push(kind)
+	PushCString(out, name)
+	FinishFramedMessage(var out)
 }
 
 /// Encodes a `Describe` (`'D'`) message targeting a prepared statement (`'S'`).
@@ -1427,30 +1467,30 @@ pub fun EncodeDescribePortal(name: String) -> List[U8] {
 
 /// Encodes an `Execute` (`'E'`) message (`maxRows = 0` fetches all rows).
 pub fun EncodeExecute(portalName: String, maxRows: I32) -> List[U8] {
-	let body: List[U8] = []
-	PushCString(body, portalName)
-	PushI32BE(body, maxRows)
-	FrameMessage(b'E', body)
+	var out = BeginFramedMessage(b'E')
+	PushCString(out, portalName)
+	PushI32BE(out, maxRows)
+	FinishFramedMessage(var out)
 }
 
 /// Encodes a `Sync` (`'S'`) message.
 pub fun EncodeSync() -> List[U8] {
-	let empty: List[U8] = []
-	FrameMessage(b'S', empty)
+	var out = BeginFramedMessage(b'S')
+	FinishFramedMessage(var out)
 }
 
 /// Encodes a `Flush` (`'H'`) message.
 pub fun EncodeFlush() -> List[U8] {
-	let empty: List[U8] = []
-	FrameMessage(b'H', empty)
+	var out = BeginFramedMessage(b'H')
+	FinishFramedMessage(var out)
 }
 
 /// Encodes a `Close` (`'C'`) message (`kind` must be `b'S'` for statement or `b'P'` for portal).
 pub fun EncodeClose(kind: U8, name: String) -> List[U8] {
-	let body: List[U8] = []
-	body.Push(kind)
-	PushCString(body, name)
-	FrameMessage(b'C', body)
+	var out = BeginFramedMessage(b'C')
+	out.Push(kind)
+	PushCString(out, name)
+	FinishFramedMessage(var out)
 }
 
 /// Encodes a `Close` (`'C'`) message targeting a prepared statement (`'S'`).
@@ -1458,15 +1498,15 @@ pub fun EncodeCloseStatement(name: String) -> List[U8] {
 	EncodeClose(b'S', name)
 }
 
-/// Encodes a `Close` (`'C'`) message targeting a bound portal (`'P'`).
+/// Encodes a `Close` (`'C'`) message targeting a portal (`'P'`).
 pub fun EncodeClosePortal(name: String) -> List[U8] {
 	EncodeClose(b'P', name)
 }
 
 /// Encodes a `Terminate` (`'X'`) message.
 pub fun EncodeTerminate() -> List[U8] {
-	let empty: List[U8] = []
-	FrameMessage(b'X', empty)
+	var out = BeginFramedMessage(b'X')
+	FinishFramedMessage(var out)
 }
 
 // --- Backend Wire Message Types & Decoder ---

@@ -146,7 +146,6 @@ fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: 
 		MockSend(stream, MakeAuthSaslContinueFrame(serverFirst))
 
 		let finalMsg = match MockReadFrontendMsg(stream, buf) {
-
 			.Some(m) => m
 			.None => return
 		}
@@ -163,7 +162,6 @@ fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: 
 		}
 
 		let salted = match Pbkdf2HmacSha256(StringToBytes(expectedPass), salt, iters, 32) {
-
 			.Ok(bs) => bs
 			.Err(_) => return
 		}
@@ -336,7 +334,6 @@ fun TestLoopbackAuthModesAndWireProtocol(t: ^testing.Test) {
 		let port = listener.Port()
 
 		let srvTask = spawn {
-
 			var srvListener = listener
 			if let .Ok(s) = srvListener.Accept() {
 				var srvStream = s
@@ -824,7 +821,6 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 	}
 
 	var conn = match PgConn.ConnectUrl(url) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("ConnectUrl failed: " + e.ToString())
