@@ -1,7 +1,7 @@
 [package]
 name = "postgres"
-version = "0.1.0"
-lin = ">=0.18.0"
+version = "0.1.1"
+lin = ">=0.19.1"
 entry = "src"
 description = "Pure-Lin PostgreSQL v3.0 wire protocol client with SCRAM-SHA-256/MD5/cleartext auth, extended parameterized queries, prepared statements, transactions, and connection pooling."
 description_zh = "纯 Lin 实现的 PostgreSQL v3.0 线协议客户端，支持 SCRAM-SHA-256/MD5/明文认证、参数化扩展查询、预编译语句、事务与连接池。"
