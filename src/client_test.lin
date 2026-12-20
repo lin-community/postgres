@@ -337,11 +337,12 @@ fun TestLoopbackAuthModesAndWireProtocol(t: ^testing.Test) {
 
 		let srvTask = spawn {
 
-			if let .Ok(s) = listener.Accept() {
+			var srvListener = listener
+			if let .Ok(s) = srvListener.Accept() {
 				var srvStream = s
 				MockServeSession(var srvStream, mode, "alice", "s3cret!")
 			}
-			listener.Close()
+			srvListener.Close()
 			0
 		}
 
@@ -462,10 +463,11 @@ fun TestLoopbackPgPoolLifecycle(t: ^testing.Test) {
 
 	// Accept 2 connections concurrently for the pool test.
 	let srvTask = spawn {
+		var srvListener = listener
 		let workers: List[Task[I64]] = []
 		var i: I64 = 0
 		for i < 2 {
-			if let .Ok(s) = listener.Accept() {
+			if let .Ok(s) = srvListener.Accept() {
 				workers.Push(spawn {
 					var st = s
 					MockServeSession(var st, "trust", "postgres", "")
@@ -479,7 +481,7 @@ fun TestLoopbackPgPoolLifecycle(t: ^testing.Test) {
 			_ = workers[wi].Join()
 			wi += 1
 		}
-		listener.Close()
+		srvListener.Close()
 		0
 	}
 
@@ -549,6 +551,265 @@ fun TestLoopbackPgPoolLifecycle(t: ^testing.Test) {
 		t.Fail("expected Acquire on closed pool to fail")
 	}
 
+	_ = srvTask.Join()
+}
+
+@Test
+fun TestP0TimeoutsSslModeAndNulValidation(t: ^testing.Test) {
+	// PG-1: connectTimeoutMs must NOT be used as write timeout; readTimeoutMs maps to read & write timeouts.
+	let cfg = PgConfig.Default().WithTimeouts(1234, 5678)
+	let timeouts = ResolveStreamTimeouts(cfg)
+	t.Equal(timeouts.0, 5678)
+	t.Equal(timeouts.1, 5678)
+
+	let zeroCfg = PgConfig.Default().WithTimeouts(9999, 0)
+	let zeroTimeouts = ResolveStreamTimeouts(zeroCfg)
+	t.Equal(zeroTimeouts.0, 0)
+	t.Equal(zeroTimeouts.1, 0)
+
+	// PG-3: sslmode whitelist validation rejects typos and TLS-requiring modes.
+	if let .Err(e) = ValidateSslMode("disable") {
+		t.Fail("disable should succeed: " + e.ToString())
+	}
+	if let .Err(e) = ValidateSslMode("allow") {
+		t.Fail("allow should succeed: " + e.ToString())
+	}
+	if let .Err(e) = ValidateSslMode("prefer") {
+		t.Fail("prefer should succeed: " + e.ToString())
+	}
+	if let .Ok(_) = ValidateSslMode("requrie") {
+		t.Fail("typo sslmode=requrie must fail")
+	}
+	if let .Ok(_) = ValidateSslMode("invalid-mode") {
+		t.Fail("unknown sslmode must fail")
+	}
+	if let .Ok(_) = ValidateSslMode("require") {
+		t.Fail("sslmode=require must fail")
+	}
+	if let .Ok(_) = ValidateSslMode("verify-ca") {
+		t.Fail("sslmode=verify-ca must fail")
+	}
+	if let .Ok(_) = ValidateSslMode("verify-full") {
+		t.Fail("sslmode=verify-full must fail")
+	}
+
+	var typoCfg = PgConfig.Default()
+	typoCfg.sslMode = "requrie"
+	if let .Ok(_) = PgConn.Connect(typoCfg) {
+		t.Fail("Connect with sslmode=requrie must fail")
+	}
+
+	// PG-9: Embedded NUL in startup user fails before connecting.
+	var nulCfg = PgConfig.Default()
+	nulCfg.user = "alice\0admin"
+	if let .Ok(_) = PgConn.Connect(nulCfg) {
+		t.Fail("Connect with embedded NUL in user must fail")
+	}
+}
+
+@Test
+fun TestP0HandshakeRequiresAuthenticationOkAndRejectsEmbeddedNulSql(t: ^testing.Test) {
+	// PG-4: Server skips AuthenticationOk and sends ReadyForQuery directly -> must fail.
+	let listener1 = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port1 = listener1.Port()
+	let srv1 = spawn {
+		var l = listener1
+		if let .Ok(s) = l.Accept() {
+			var st = s
+			let buf: List[U8] = []
+			if MockReadStartup(st, buf) {
+				MockSendReadyBlock(st, b'I')
+			}
+			st.Close()
+		}
+		l.Close()
+		0
+	}
+	let cfg1 = PgConfig.New("127.0.0.1", port1, "alice", "", "testdb")
+	match PgConn.Connect(cfg1) {
+		.Ok(c) => {
+			var conn = c
+			conn.Close()
+			t.Fail("expected Connect to fail when server skips AuthenticationOk")
+		}
+		.Err(err) => {
+			t.Assert(err.message.Contains("AuthenticationOk"), "error must mention AuthenticationOk: " + err.message)
+		}
+	}
+	_ = srv1.Join()
+
+	// PG-9: Embedded NUL in SQL / prepared statement name rejected on live mock connection.
+	let listener2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener2 failed: " + e)
+			return
+		}
+	}
+	let port2 = listener2.Port()
+	let srv2 = spawn {
+		var l = listener2
+		if let .Ok(s) = l.Accept() {
+			var st = s
+			MockServeSession(var st, "trust", "alice", "")
+		}
+		l.Close()
+		0
+	}
+	var conn = match PgConn.Connect(PgConfig.New("127.0.0.1", port2, "alice", "", "testdb")) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Connect failed: " + e.ToString())
+			_ = srv2.Join()
+			return
+		}
+	}
+	if let .Ok(_) = conn.Query("SELECT 1\0DROP TABLE users") {
+		t.Fail("Query with embedded NUL must fail")
+	}
+	if let .Ok(_) = conn.ExecParams("SELECT $1\0", [PgValue.Int(1)]) {
+		t.Fail("ExecParams with embedded NUL must fail")
+	}
+	if let .Ok(_) = conn.Prepare("bad\0stmt", "SELECT 1") {
+		t.Fail("Prepare with embedded NUL in name must fail")
+	}
+	// Connection must still be healthy after client-side validation errors.
+	if let .Err(e) = conn.Ping() {
+		t.Fail("Ping after NUL rejection failed: " + e.ToString())
+	}
+	conn.Close()
+	_ = srv2.Join()
+}
+
+@Test
+fun TestP0PoolDuplicateReleaseAndConcurrency(t: ^testing.Test) {
+	// PG-7 & PG-8: Duplicate release safety + multi-task concurrent Acquire/Release.
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+
+	// Accept up to 4 connections (pool maxConns = 4).
+	let srvTask = spawn {
+		var l = listener
+		let workers: List[Task[I64]] = []
+		var i: I64 = 0
+		for i < 4 {
+			if let .Ok(s) = l.Accept() {
+				workers.Push(spawn {
+					var st = s
+					MockServeSession(var st, "trust", "postgres", "")
+					0
+				})
+			} else {
+				break
+			}
+			i += 1
+		}
+		var wi: I64 = 0
+		for wi < workers.Len() {
+			_ = workers[wi].Join()
+			wi += 1
+		}
+		l.Close()
+		0
+	}
+
+	let cfg = PgConfig.New("127.0.0.1", port, "postgres", "", "postgres")
+	var pool = PgPool.New(cfg, 4)
+
+	// Acquire 1 connection, then Release the same copy twice (PG-7).
+	let c1 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Acquire failed: " + e.ToString())
+			pool.Close()
+			return
+		}
+	}
+	t.Equal(pool.ActiveCount(), 1)
+	t.Equal(pool.IdleCount(), 0)
+
+	pool.Release(c1)
+	t.Equal(pool.ActiveCount(), 0)
+	t.Equal(pool.IdleCount(), 1)
+
+	// Duplicate release must be ignored: idle must stay 1 and active must stay 0 (never underflow).
+	pool.Release(c1)
+	t.Equal(pool.ActiveCount(), 0)
+	t.Equal(pool.IdleCount(), 1)
+
+	// Releasing a standalone non-pool connection must also be ignored.
+	var standalone = match PgConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("standalone Connect failed: " + e.ToString())
+			pool.Close()
+			return
+		}
+	}
+	pool.Release(standalone)
+	t.Equal(pool.ActiveCount(), 0)
+	t.Equal(pool.IdleCount(), 1)
+	standalone.Close()
+
+	// Concurrent Acquire/Query/Release across 4 spawned workers (PG-8).
+	// Note: 2 connections already accepted by server (1 in pool idle + 1 standalone), 2 more available.
+	let tasks: List[Task[I64]] = []
+	var ti: I64 = 0
+	for ti < 2 {
+		tasks.Push(spawn {
+			var p = pool
+			var okCount: I64 = 0
+			var k: I64 = 0
+			for k < 5 {
+				match p.Query("SELECT 1") {
+					.Ok(res) => {
+						if res.rows.Len() == 1 {
+							okCount += 1
+						}
+					}
+					.Err(_) => {}
+				}
+				k += 1
+			}
+			okCount
+		})
+		ti += 1
+	}
+
+	var totalOk: I64 = 0
+	var ji: I64 = 0
+	for ji < tasks.Len() {
+		totalOk += tasks[ji].Join()
+		ji += 1
+	}
+	t.Equal(totalOk, 10)
+	t.Equal(pool.ActiveCount(), 0)
+	t.Assert(pool.IdleCount() >= 1 && pool.IdleCount() <= 4, "idle count within bounds")
+
+	pool.Close()
+	// Connect dummy sockets if server is still waiting to accept remaining slots so srvTask exits cleanly.
+	var di: I64 = 0
+	for di < 4 {
+		if let .Ok(mutS) = net.TcpStream.Connect("127.0.0.1", port) {
+			var ds = mutS
+			ds.Close()
+		} else {
+			break
+		}
+		di += 1
+	}
 	_ = srvTask.Join()
 }
 

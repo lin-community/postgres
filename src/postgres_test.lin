@@ -712,3 +712,53 @@ fun TestPgValueAndPgRowConversions(t: ^testing.Test) {
 		.Err(e) => t.Fail(e)
 	}
 }
+
+@Test
+fun TestP0FrameLimitScramBoundsOverflowAndNul(t: ^testing.Test) {
+	// PG-2: Oversized backend message length (> MAX_BACKEND_MESSAGE_LEN) must fail immediately
+	// without waiting for or allocating the declared payload size.
+	let hugeFrame: List[U8] = [b'D']
+	PushI32BE(hugeFrame, (MAX_BACKEND_MESSAGE_LEN + 1) as I32)
+	match DecodeBackendMessage(hugeFrame, 0) {
+		.Err(e) => t.Assert(e.Contains("exceeds maximum"), "expected max length error: " + e)
+		_ => t.Fail("expected oversized backend frame to return error")
+	}
+
+	let twoGbFrame: List[U8] = [b'D']
+	PushI32BE(twoGbFrame, 0x7FFFFFFF as I32)
+	match DecodeBackendMessage(twoGbFrame, 0) {
+		.Err(e) => t.Assert(e.Contains("exceeds maximum"), "expected max length error for 2GB frame: " + e)
+		_ => t.Fail("expected 2GB backend frame to return error")
+	}
+
+	// PG-5: SCRAM iteration count exceeding MAX_SCRAM_ITERATIONS (1,000,000) must fail.
+	var scram = ScramClient.New("secret", "clientnonce1")
+	let tooManyIters = "r=clientnonce1serverpart,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=" + I64ToString(MAX_SCRAM_ITERATIONS + 1)
+	match scram.ProcessServerFirst(tooManyIters) {
+		.Err(e) => t.Assert(e.Contains("bounds"), "expected iteration bounds error: " + e)
+		.Ok(_) => t.Fail("expected SCRAM iteration count > MAX_SCRAM_ITERATIONS to fail")
+	}
+
+	// PG-6: ParsePositiveIntStrict must detect I64 overflow instead of wrapping around.
+	t.Assert(ParsePositiveIntStrict("9223372036854775807") == .Some(9223372036854775807), "MAX_I64 should parse")
+	t.Assert(ParsePositiveIntStrict("9223372036854775808") == .None, "MAX_I64+1 must fail overflow check")
+	t.Assert(ParsePositiveIntStrict("99999999999999999999999999") == .None, "huge integer string must fail overflow check")
+	var scram2 = ScramClient.New("secret", "clientnonce2")
+	if let .Ok(_) = scram2.ProcessServerFirst("r=clientnonce2srv,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=99999999999999999999999") {
+		t.Fail("expected SCRAM overflowing iteration count to fail")
+	}
+
+	// PG-9: ValidateCString and ParseConnUrl reject embedded NUL bytes.
+	if let .Ok(_) = ValidateCString("hello\0world", "sql") {
+		t.Fail("expected ValidateCString to reject embedded NUL")
+	}
+	if let .Err(e) = ValidateCString("SELECT 1", "sql") {
+		t.Fail("valid C-string rejected: " + e)
+	}
+	if let .Ok(_) = ParseConnUrl("postgres://alice%00admin:pw@localhost/db") {
+		t.Fail("expected ParseConnUrl to reject %00 in username")
+	}
+	if let .Ok(_) = ParseConnUrl("postgres://alice:pw@localhost/db?application_name=foo%00bar") {
+		t.Fail("expected ParseConnUrl to reject %00 in application_name")
+	}
+}

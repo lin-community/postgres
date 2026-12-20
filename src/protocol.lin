@@ -19,6 +19,9 @@ pub const PG_SSL_REQUEST_CODE: I32 = 80877103 as I32
 /// Default PostgreSQL TCP port.
 pub const DEFAULT_PG_PORT: I64 = 5432
 
+/// Maximum accepted backend wire message length (64 MiB) to prevent unbounded memory allocation.
+pub const MAX_BACKEND_MESSAGE_LEN: I64 = 67108864
+
 /// Wire format code for PostgreSQL text encoding.
 pub const FORMAT_TEXT: I16 = 0 as I16
 
@@ -63,6 +66,30 @@ fun PushI32BE(buf: List[U8], v: I32) {
 	buf.Push((u >> 16 & 0xFF as U32) as U8)
 	buf.Push((u >> 8 & 0xFF as U32) as U8)
 	buf.Push((u & 0xFF as U32) as U8)
+}
+
+/// Returns `true` if `s` contains an embedded NUL (`0x00`) byte.
+pub fun HasEmbeddedNul(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == 0 as U8 { return true }
+		i += 1
+	}
+	false
+}
+
+/// Validates that `s` does not contain embedded NUL (`0x00`) bytes, which would truncate PostgreSQL C-strings.
+pub fun ValidateCString(s: String, fieldName: String) -> Unit ! String {
+	if HasEmbeddedNul(s) {
+		return .Err("postgres: " + fieldName + " must not contain embedded NUL bytes")
+	}
+	.Ok(.())
+}
+
+fun PushCStringChecked(buf: List[U8], s: String, fieldName: String) -> Unit ! String {
+	try ValidateCString(s, fieldName)
+	PushCString(buf, s)
+	.Ok(.())
 }
 
 fun PushCString(buf: List[U8], s: String) {
@@ -448,6 +475,20 @@ pub fun ParseConnUrl(url: String) -> PgConfig ! String {
 			}
 			pi += 1
 		}
+	}
+
+	try ValidateCString(cfg.user, "user")
+	try ValidateCString(cfg.password, "password")
+	try ValidateCString(cfg.database, "database")
+	try ValidateCString(cfg.host, "host")
+	try ValidateCString(cfg.applicationName, "application_name")
+	let extraKeys = cfg.extraParams.Keys()
+	var eki: I64 = 0
+	for eki < extraKeys.Len() {
+		let ek = extraKeys[eki]
+		try ValidateCString(ek, "startup parameter name")
+		try ValidateCString(cfg.extraParams.GetOr(ek, ""), "startup parameter value")
+		eki += 1
 	}
 
 	.Ok(cfg)
@@ -1431,6 +1472,9 @@ pub fun DecodeBackendMessage(buf: List[U8], offset: I64) -> ?struct(BackendMessa
 	let msgLen = ReadI32BE(buf, offset + 1) as I64
 	if msgLen < 4 {
 		return .Err("postgres: invalid wire message length (< 4): " + I64ToString(msgLen))
+	}
+	if msgLen > MAX_BACKEND_MESSAGE_LEN {
+		return .Err("postgres: wire message length exceeds maximum (" + I64ToString(MAX_BACKEND_MESSAGE_LEN) + " bytes): " + I64ToString(msgLen))
 	}
 	let totalLen = 1 + msgLen
 	if avail < totalLen { return .Ok(.None) }

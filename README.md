@@ -130,6 +130,11 @@ LIN_PG_TEST_URL="postgres://postgres:secret@127.0.0.1:15432/postgres" lin test -
 docker stop pg17-test
 ```
 
+## Known Limitations
+
+- **Connect timeout**: `std.net.TcpStream.Connect` does not currently accept a connection timeout parameter, so `PgConfig.connectTimeoutMs` is reserved for future stdlib support and TCP connection establishment has no built-in timeout. `PgConfig.readTimeoutMs` governs both socket read and write I/O timeouts once connected.
+- **TLS / `sslmode`**: Plain `std.net.TcpStream` does not perform TLS handshakes. `sslmode=require`, `verify-ca`, and `verify-full` are rejected with an explicit error, and unknown `sslmode` values are rejected. `sslmode=disable`, `allow`, and `prefer` connect over plaintext TCP.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).

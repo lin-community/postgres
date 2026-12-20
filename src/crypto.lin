@@ -321,6 +321,11 @@ fun ScramEscapeUsername(user: String) -> String {
 	sb.Build()
 }
 
+/// Maximum allowed SCRAM-SHA-256 PBKDF2 iteration count to prevent server-induced DoS.
+pub const MAX_SCRAM_ITERATIONS: I64 = 1000000
+
+const MAX_I64_VALUE: I64 = 9223372036854775807
+
 fun ParsePositiveIntStrict(s: String) -> ?I64 {
 	if s.Len() == 0 { return .None }
 	var acc: I64 = 0
@@ -328,7 +333,9 @@ fun ParsePositiveIntStrict(s: String) -> ?I64 {
 	for i < s.Len() {
 		let b = s.ByteAt(i)
 		if b < b'0' || b > b'9' { return .None }
-		acc = acc * 10 + (b - b'0') as I64
+		let d = (b - b'0') as I64
+		if acc > (MAX_I64_VALUE - d) / 10 { return .None }
+		acc = acc * 10 + d
 		i += 1
 	}
 	.Some(acc)
@@ -430,8 +437,8 @@ def ScramClient {
 			.Some(n) => n
 			.None => return .Err("scram: invalid iteration count in server-first-message")
 		}
-		if iterations < 1 || iterations > 10000000 {
-			return .Err("scram: iteration count out of safe bounds")
+		if iterations < 1 || iterations > MAX_SCRAM_ITERATIONS {
+			return .Err("scram: iteration count out of safe bounds (1.." + I64ToString(MAX_SCRAM_ITERATIONS) + ")")
 		}
 		let salt = try Base64DecodeBytes(saltB64)
 
