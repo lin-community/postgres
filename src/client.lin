@@ -701,13 +701,13 @@ def PgPool {
 		PgPool{
 			config: config
 			state: Mutex[PgPoolState].New(PgPoolState{
-			idle: empty
-			activeIds: active
-			nextConnId: 1
-			maxConns: cap
-			maxIdle: idleCap
-			closed: false
-		})
+				idle: empty
+				activeIds: active
+				nextConnId: 1
+				maxConns: cap
+				maxIdle: idleCap
+				closed: false
+			})
 		}
 	}
 
