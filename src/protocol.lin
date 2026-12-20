@@ -189,14 +189,20 @@ fun BeginFramedMessage(tag: U8) -> List[U8] {
 	out
 }
 
+/// Patches the big-endian length prefix at `lengthOffset` with `out.Len() - lengthOffset`.
+/// The prefix counts itself plus all following bytes, matching PostgreSQL's framing.
+fun BackfillLengthPrefix(var out: List[U8], lengthOffset: I64) -> List[U8] {
+	let frameLen = out.Len() - lengthOffset
+	out.Set(lengthOffset, (frameLen >> 24 & 0xFF) as U8)
+	out.Set(lengthOffset + 1, (frameLen >> 16 & 0xFF) as U8)
+	out.Set(lengthOffset + 2, (frameLen >> 8 & 0xFF) as U8)
+	out.Set(lengthOffset + 3, (frameLen & 0xFF) as U8)
+	out
+}
+
 /// Patches the big-endian length (body length + 4) of a frame started by `BeginFramedMessage`.
 fun FinishFramedMessage(var out: List[U8]) -> List[U8] {
-	let bodyLen = out.Len() - 1
-	out.Set(1, (bodyLen >> 24 & 0xFF) as U8)
-	out.Set(2, (bodyLen >> 16 & 0xFF) as U8)
-	out.Set(3, (bodyLen >> 8 & 0xFF) as U8)
-	out.Set(4, (bodyLen & 0xFF) as U8)
-	out
+	BackfillLengthPrefix(var out, 1)
 }
 
 fun FrameMessage(tag: U8, body: List[U8]) -> List[U8] {
@@ -1324,7 +1330,7 @@ pub fun ParseCommandTagRowsAffected(tag: String) -> I64 {
 
 /// Encodes a PostgreSQL v3.0 `StartupMessage` (no leading type tag).
 pub fun EncodeStartupMessage(params: Map[String, String]) -> List[U8] {
-	let out: List[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8]
+	var out: List[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8]
 	PushI32BE(out, PG_PROTOCOL_V3)
 	var keys = params.Keys()
 	keys.Sort()
@@ -1337,12 +1343,7 @@ pub fun EncodeStartupMessage(params: Map[String, String]) -> List[U8] {
 		i += 1
 	}
 	out.Push(0 as U8)
-	let totalLen = out.Len()
-	out.Set(0, (totalLen >> 24 & 0xFF) as U8)
-	out.Set(1, (totalLen >> 16 & 0xFF) as U8)
-	out.Set(2, (totalLen >> 8 & 0xFF) as U8)
-	out.Set(3, (totalLen & 0xFF) as U8)
-	out
+	BackfillLengthPrefix(var out, 0)
 }
 
 /// Encodes a PostgreSQL `CancelRequest` message (16 bytes, no leading type tag).

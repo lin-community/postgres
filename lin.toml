@@ -1,6 +1,6 @@
 [package]
 name = "postgres"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.19.1"
 entry = "src"
 description = "Pure-Lin PostgreSQL v3.0 wire protocol client with SCRAM-SHA-256/MD5/cleartext auth, extended parameterized queries, prepared statements, transactions, and connection pooling."

@@ -419,6 +419,50 @@ fun TestFrontendMessageEncoders(t: ^testing.Test) {
 }
 
 @Test
+fun TestWireFramingExactBytes(t: ^testing.Test) {
+	// StartupMessage: sorted key/value cstrings prefixed by total big-endian length.
+	let params: Map[String, String] = [:]
+	params.Set("user", "u")
+	params.Set("database", "d")
+	let startup = EncodeStartupMessage(params)
+	let expectedStartup: List[U8] = [0 as U8, 0 as U8, 0 as U8, 27 as U8, 0 as U8, 3 as U8, 0 as U8, 0 as U8, b'd', b'a', b't', b'a', b'b', b'a', b's', b'e', 0 as U8, b'd', 0 as U8, b'u', b's', b'e', b'r', 0 as U8, b'u', 0 as U8, 0 as U8]
+	t.Equal(startup.Len(), expectedStartup.Len())
+	if startup.Len() == expectedStartup.Len() {
+		var i: I64 = 0
+		for i < startup.Len() {
+			t.Equal(startup[i], expectedStartup[i])
+			i += 1
+		}
+	}
+
+	// Framed Query: tag + big-endian length (body + 4) + cstring body.
+	let q = EncodeQuery("SELECT 1")
+	let expectedQuery: List[U8] = [b'Q', 0 as U8, 0 as U8, 0 as U8, 13 as U8, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'1', 0 as U8]
+	t.Equal(q.Len(), expectedQuery.Len())
+	if q.Len() == expectedQuery.Len() {
+		var i: I64 = 0
+		for i < q.Len() {
+			t.Equal(q[i], expectedQuery[i])
+			i += 1
+		}
+	}
+
+	// Begin/Finish framing must produce identical bytes to FrameMessage.
+	var manual = BeginFramedMessage(b'Q')
+	AppendBytes(manual, StringToBytes("SELECT 1"))
+	_ = FinishFramedMessage(var manual)
+	let framed = FrameMessage(b'Q', StringToBytes("SELECT 1"))
+	t.Equal(manual.Len(), framed.Len())
+	if manual.Len() == framed.Len() {
+		var i: I64 = 0
+		for i < manual.Len() {
+			t.Equal(manual[i], framed[i])
+			i += 1
+		}
+	}
+}
+
+@Test
 fun TestBackendMessageDecoderAndFraming(t: ^testing.Test) {
 	// Build a stream containing every backend message type back-to-back.
 	let stream: List[U8] = []

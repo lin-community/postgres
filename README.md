@@ -17,7 +17,7 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
   - `PgConfig` & `ParseConnUrl("postgres://user:pass@host:5432/db?...")`
   - Simple queries (`Exec`, `Query`, `Ping`)
   - Extended parameterized queries (`QueryParams`, `ExecParams`) and reusable named prepared statements (`Prepare`, `QueryPrepared`, `ExecPrepared`, `ClosePrepared`)
-  - Typed `PgValue` (`Null`, `Bool`, `Int`, `Float`, `Text`, `Bytes`, `Json`) and `PgRow` getters (`GetString`, `GetI64`, `GetF64`, `GetBool`, `GetBytes`, `IsNull`, `GetValue`, `*ByName`, `GetOpt*`) with PostgreSQL hex & escape `BYTEA` decoding
+  - Typed `PgValue` (`Null`, `Bool`, `Int`, `Float`, `Text`, `Bytes`, `Json`, `Timestamp`, `Numeric`, `Uuid`, `Array`) and `PgRow` getters (`GetString`, `GetI64`, `GetF64`, `GetBool`, `GetBytes`, `IsNull`, `GetValue`, `*ByName`, `GetOpt*`) with PostgreSQL hex & escape `BYTEA` decoding
   - Transactions (`Begin`, `Commit`, `Rollback`, `TxStatus`) and structured SQLSTATE helpers (`IsUniqueViolation`, `IsForeignKeyViolation`, `IsNotNullViolation`, `IsCheckViolation`, `IsSerializationFailure`, `IsDeadlockDetected`)
   - Bounded connection pool (`PgPool.New`, `Acquire`, `Release`, `Exec`, `Query`, `ExecParams`, `QueryParams`, `Close`) with automatic rollback of uncommitted transactions on release.
 
@@ -25,7 +25,7 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
 
 ```toml
 [dependencies]
-"lin-community/postgres" = "0.1.0"
+"lin-community/postgres" = "0.1.2"
 ```
 
 ```bash
