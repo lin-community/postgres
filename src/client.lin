@@ -8,6 +8,11 @@
 import std.net
 import std.rand
 
+const READ_BUF_COMPACT_THRESHOLD: I64 = 4096
+const TCP_RECV_CHUNK_SIZE: I64 = 16384
+const DEFAULT_POOL_MAX_CONNS: I64 = 4
+const SCRAM_NONCE_BYTES: I64 = 18
+
 pub struct PreparedStatement {
 	pub name: String
 	pub sql: String
@@ -48,8 +53,24 @@ fun BuildBindInputs(params: List[PgValue]) -> struct(List[I32], List[I16], List[
 	.(oids, fmts, encoded)
 }
 
+fun BuildExtendedQuery(stmtName: String, sql: String, params: List[PgValue], includeParse: Bool, includeDescribe: Bool) -> List[U8] {
+	let inputs = BuildBindInputs(params)
+	let resultFmts: List[I16] = []
+	let wire: List[U8] = []
+	if includeParse {
+		PushBytes(wire, EncodeParse(stmtName, sql, inputs.0))
+	}
+	PushBytes(wire, EncodeBind("", stmtName, inputs.1, inputs.2, resultFmts))
+	if includeDescribe {
+		PushBytes(wire, EncodeDescribePortal(""))
+	}
+	PushBytes(wire, EncodeExecute("", 0 as I32))
+	PushBytes(wire, EncodeSync())
+	wire
+}
+
 fun GenerateScramNonce() -> String ! PgError {
-	let raw = match rand.RandomBytes(18) {
+	let raw = match rand.RandomBytes(SCRAM_NONCE_BYTES) {
 		.Ok(bs) => bs
 		.Err(e) => return .Err(PgError.Client("postgres: CSPRNG failed: " + e.ToString()))
 	}
@@ -339,7 +360,7 @@ def PgConn {
 			self.readPos = 0
 			return
 		}
-		if self.readPos >= 4096 && self.readPos * 2 >= self.readBuf.Len() {
+		if self.readPos >= READ_BUF_COMPACT_THRESHOLD && self.readPos * 2 >= self.readBuf.Len() {
 			self.readBuf = SliceByteList(self.readBuf, self.readPos, self.readBuf.Len())
 			self.readPos = 0
 		}
@@ -362,7 +383,7 @@ def PgConn {
 					return .Ok(pair.0)
 				}
 				.None => {
-					let chunk = match self.stream.Recv(16384) {
+					let chunk = match self.stream.Recv(TCP_RECV_CHUNK_SIZE) {
 						.Ok(c) => c
 						.Err(e) => {
 							self.ForceClose()
@@ -419,73 +440,9 @@ def PgConn {
 		.Ok(.())
 	}
 
-	fun RunSimpleQuery(var self, sql: String, collectRows: Bool) -> QueryResult ! PgError {
-		try ValidatePgCString(sql, "sql")
-		try self.WriteWire(EncodeQuery(sql))
+	fun DrainQueryResponse(var self, collectRows: Bool) -> QueryResult ! PgError {
 		var cols: List[ColumnInfo] = []
-		var rows: List[PgRow] = []
-		var cmdTag = ""
-		var hasErr = false
-		var firstErr = PgError.Client("")
-
-		for {
-			let msg = try self.ReadMessage()
-			match msg {
-				.RowDescription(c) => {
-					cols = c
-					rows = []
-				}
-				.DataRow(fields) => {
-					if collectRows {
-						rows.Push(PgRow.New(cols, fields))
-					}
-				}
-				.CommandComplete(tag) => {
-					cmdTag = tag
-				}
-				.EmptyQueryResponse => {
-					cmdTag = ""
-				}
-				.NoticeResponse(notice) => {
-					self.notices.Push(notice)
-				}
-				.ErrorResponse(err) => {
-					if !hasErr {
-						hasErr = true
-						firstErr = err
-					}
-				}
-				.ReadyForQuery(st) => {
-					self.txStatus = st
-					break
-				}
-				_ => {}
-			}
-		}
-
-		if hasErr { return .Err(firstErr) }
-		.Ok(QueryResult{
-			columns: cols
-			rows: rows
-			commandTag: cmdTag
-			rowsAffected: ParseCommandTagRowsAffected(cmdTag)
-		})
-	}
-
-	/// Executes a simple query (`'Q'`) and returns its `QueryResult` (discarding any result rows).
-
-	pub fun Exec(var self, sql: String) -> QueryResult ! PgError {
-		self.RunSimpleQuery(sql, false)
-	}
-
-	/// Executes a simple query (`'Q'`) and returns its `QueryResult` including all columns and rows.
-
-	pub fun Query(var self, sql: String) -> QueryResult ! PgError {
-		self.RunSimpleQuery(sql, true)
-	}
-
-	fun RunExtendedDrain(var self, collectRows: Bool) -> QueryResult ! PgError {
-		var cols: List[ColumnInfo] = []
+		var colIdx: Map[String, I64] = [:]
 		var rows: List[PgRow] = []
 		var cmdTag = ""
 		var hasErr = false
@@ -499,15 +456,17 @@ def PgConn {
 				.CloseComplete => {}
 				.NoData => {
 					cols = []
+					colIdx = [:]
 				}
 				.ParameterDescription(_) => {}
 				.RowDescription(c) => {
 					cols = c
+					colIdx = BuildColumnIndex(c)
 					rows = []
 				}
 				.DataRow(fields) => {
 					if collectRows {
-						rows.Push(PgRow.New(cols, fields))
+						rows.Push(PgRow.NewWithIndex(cols, colIdx, fields))
 					}
 				}
 				.CommandComplete(tag) => {
@@ -543,21 +502,31 @@ def PgConn {
 		})
 	}
 
+	fun RunSimpleQuery(var self, sql: String, collectRows: Bool) -> QueryResult ! PgError {
+		try ValidatePgCString(sql, "sql")
+		try self.WriteWire(EncodeQuery(sql))
+		self.DrainQueryResponse(collectRows)
+	}
+
+	/// Executes a simple query (`'Q'`) and returns its `QueryResult` (discarding any result rows).
+
+	pub fun Exec(var self, sql: String) -> QueryResult ! PgError {
+		self.RunSimpleQuery(sql, false)
+	}
+
+	/// Executes a simple query (`'Q'`) and returns its `QueryResult` including all columns and rows.
+
+	pub fun Query(var self, sql: String) -> QueryResult ! PgError {
+		self.RunSimpleQuery(sql, true)
+	}
+
 	/// Executes a parameterized extended query (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`)
 	/// using positional `$1, $2, ...` placeholders and returns all columns and rows.
 
 	pub fun QueryParams(var self, sql: String, params: List[PgValue]) -> QueryResult ! PgError {
 		try ValidatePgCString(sql, "sql")
-		let inputs = BuildBindInputs(params)
-		let resultFmts: List[I16] = []
-		let wire: List[U8] = []
-		PushBytes(wire, EncodeParse("", sql, inputs.0))
-		PushBytes(wire, EncodeBind("", "", inputs.1, inputs.2, resultFmts))
-		PushBytes(wire, EncodeDescribePortal(""))
-		PushBytes(wire, EncodeExecute("", 0 as I32))
-		PushBytes(wire, EncodeSync())
-		try self.WriteWire(wire)
-		self.RunExtendedDrain(true)
+		try self.WriteWire(BuildExtendedQuery("", sql, params, true, true))
+		self.DrainQueryResponse(true)
 	}
 
 	/// Executes a parameterized extended command (`Parse` + `Bind` + `Execute` + `Sync`)
@@ -565,15 +534,8 @@ def PgConn {
 
 	pub fun ExecParams(var self, sql: String, params: List[PgValue]) -> QueryResult ! PgError {
 		try ValidatePgCString(sql, "sql")
-		let inputs = BuildBindInputs(params)
-		let resultFmts: List[I16] = []
-		let wire: List[U8] = []
-		PushBytes(wire, EncodeParse("", sql, inputs.0))
-		PushBytes(wire, EncodeBind("", "", inputs.1, inputs.2, resultFmts))
-		PushBytes(wire, EncodeExecute("", 0 as I32))
-		PushBytes(wire, EncodeSync())
-		try self.WriteWire(wire)
-		self.RunExtendedDrain(false)
+		try self.WriteWire(BuildExtendedQuery("", sql, params, true, false))
+		self.DrainQueryResponse(false)
 	}
 
 	/// Creates a named server-side prepared statement (`Parse` + `Describe('S')` + `Sync`).
@@ -636,29 +598,16 @@ def PgConn {
 
 	pub fun QueryPrepared(var self, name: String, params: List[PgValue]) -> QueryResult ! PgError {
 		try ValidatePgCString(name, "statement name")
-		let inputs = BuildBindInputs(params)
-		let resultFmts: List[I16] = []
-		let wire: List[U8] = []
-		PushBytes(wire, EncodeBind("", name, inputs.1, inputs.2, resultFmts))
-		PushBytes(wire, EncodeDescribePortal(""))
-		PushBytes(wire, EncodeExecute("", 0 as I32))
-		PushBytes(wire, EncodeSync())
-		try self.WriteWire(wire)
-		self.RunExtendedDrain(true)
+		try self.WriteWire(BuildExtendedQuery(name, "", params, false, true))
+		self.DrainQueryResponse(true)
 	}
 
 	/// Executes a previously prepared statement `name` with `params` and discards rows.
 
 	pub fun ExecPrepared(var self, name: String, params: List[PgValue]) -> QueryResult ! PgError {
 		try ValidatePgCString(name, "statement name")
-		let inputs = BuildBindInputs(params)
-		let resultFmts: List[I16] = []
-		let wire: List[U8] = []
-		PushBytes(wire, EncodeBind("", name, inputs.1, inputs.2, resultFmts))
-		PushBytes(wire, EncodeExecute("", 0 as I32))
-		PushBytes(wire, EncodeSync())
-		try self.WriteWire(wire)
-		self.RunExtendedDrain(false)
+		try self.WriteWire(BuildExtendedQuery(name, "", params, false, false))
+		self.DrainQueryResponse(false)
 	}
 
 	/// Deallocates a named prepared statement on the server (`Close('S')` + `Sync`).
@@ -669,7 +618,7 @@ def PgConn {
 		PushBytes(wire, EncodeCloseStatement(name))
 		PushBytes(wire, EncodeSync())
 		try self.WriteWire(wire)
-		_ = try self.RunExtendedDrain(false)
+		_ = try self.DrainQueryResponse(false)
 		.Ok(.())
 	}
 
@@ -736,14 +685,14 @@ def PgPool {
 
 	/// Creates a new `PgPool` with `maxConns` (defaults to `4` if `<= 0`) and `maxIdle = maxConns`.
 	pub fun New(config: PgConfig, maxConns: I64) -> PgPool {
-		let cap = if maxConns <= 0 { 4 } else { maxConns }
+		let cap = if maxConns <= 0 { DEFAULT_POOL_MAX_CONNS } else { maxConns }
 		PgPool.NewWithIdle(config, cap, cap)
 	}
 
 	/// Creates a new `PgPool` with explicit `maxConns` and `maxIdle` limits.
 
 	pub fun NewWithIdle(config: PgConfig, maxConns: I64, maxIdle: I64) -> PgPool {
-		let cap = if maxConns <= 0 { 4 } else { maxConns }
+		let cap = if maxConns <= 0 { DEFAULT_POOL_MAX_CONNS } else { maxConns }
 		let idleCap = if maxIdle < 0 {
 			0
 		} else if maxIdle > cap {

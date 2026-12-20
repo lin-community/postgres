@@ -762,3 +762,117 @@ fun TestP0FrameLimitScramBoundsOverflowAndNul(t: ^testing.Test) {
 		t.Fail("expected ParseConnUrl to reject %00 in application_name")
 	}
 }
+
+@Test
+fun TestExtendedPgValueTypesAndColumnIndex(t: ^testing.Test) {
+	// Parameter encoding for Timestamp, Numeric, Uuid, and Array.
+	match PgValue.Timestamp("2026-12-20 12:34:56.789+00").ToParamBytes() {
+		.Some(bs) => t.Equal(BytesToString(bs), "2026-12-20 12:34:56.789+00")
+		.None => t.Fail("expected Timestamp param bytes")
+	}
+	t.Equal(PgValue.Numeric("12345.67890").ParamOid(), OID_NUMERIC)
+	t.Equal(PgValue.Uuid("550e8400-e29b-41d4-a716-446655440000").ParamOid(), OID_UUID)
+	let arrVal = PgValue.Array([PgValue.Text("a,b"), PgValue.Text("c\"d"), PgValue.Null, PgValue.Int(7)])
+	match arrVal.ToParamBytes() {
+		.Some(bs) => t.Equal(BytesToString(bs), "{\"a,b\",\"c\\\"d\",NULL,7}")
+		.None => t.Fail("expected Array param bytes")
+	}
+
+	// Decoding Timestamp, Numeric, Uuid, and Array OIDs via PgRow.GetValue.
+	let cols: List[ColumnInfo] = [ColumnInfo{
+		name: "created_at"
+		tableOid: 0 as I32
+		columnAttrNum: 1 as I16
+		typeOid: OID_TIMESTAMPTZ
+		typeSize: 8 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "amount"
+		tableOid: 0 as I32
+		columnAttrNum: 2 as I16
+		typeOid: OID_NUMERIC
+		typeSize: -1 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "uid"
+		tableOid: 0 as I32
+		columnAttrNum: 3 as I16
+		typeOid: OID_UUID
+		typeSize: 16 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "tags"
+		tableOid: 0 as I32
+		columnAttrNum: 4 as I16
+		typeOid: OID_TEXT_ARRAY
+		typeSize: -1 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}, ColumnInfo{
+		name: "ids"
+		tableOid: 0 as I32
+		columnAttrNum: 5 as I16
+		typeOid: OID_INT8_ARRAY
+		typeSize: -1 as I16
+		typeModifier: -1 as I32
+		formatCode: FORMAT_TEXT
+	}]
+	let fields: List[?List[U8]] = [.Some(StringToBytes("2026-12-20 12:34:56+00")), .Some(StringToBytes("999999999999999999.123456")), .Some(StringToBytes("550e8400-e29b-41d4-a716-446655440000")), .Some(StringToBytes("{\"hello,world\",\"a\\\"b\",NULL,plain}")), .Some(StringToBytes("{10,20,NULL,30}"))]
+	let row = PgRow.New(cols, fields)
+	t.Assert(row.ColumnIndex("uid") == .Some(2), "cached column index lookup")
+	t.Assert(row.ColumnIndex("missing") == .None, "missing column index lookup")
+
+	match row.GetValueByName("created_at") {
+		.Ok(.Timestamp(ts)) => t.Equal(ts, "2026-12-20 12:34:56+00")
+		_ => t.Fail("expected PgValue.Timestamp")
+	}
+	match row.GetValueByName("amount") {
+		.Ok(.Numeric(num)) => t.Equal(num, "999999999999999999.123456")
+		_ => t.Fail("expected PgValue.Numeric")
+	}
+	match row.GetValueByName("uid") {
+		.Ok(.Uuid(u)) => t.Equal(u, "550e8400-e29b-41d4-a716-446655440000")
+		_ => t.Fail("expected PgValue.Uuid")
+	}
+	match row.GetValueByName("tags") {
+		.Ok(.Array(items)) => {
+			t.Equal(items.Len(), 4)
+			match items[0] {
+				.Text(s) => t.Equal(s, "hello,world")
+				_ => t.Fail("expected Text[0]")
+			}
+			match items[1] {
+				.Text(s) => t.Equal(s, "a\"b")
+				_ => t.Fail("expected Text[1]")
+			}
+			t.Assert(items[2].IsNull(), "expected Null[2]")
+			match items[3] {
+				.Text(s) => t.Equal(s, "plain")
+				_ => t.Fail("expected Text[3]")
+			}
+		}
+		_ => t.Fail("expected PgValue.Array for tags")
+	}
+	match row.GetValueByName("ids") {
+		.Ok(.Array(items)) => {
+			t.Equal(items.Len(), 4)
+			match items[0] {
+				.Int(v) => t.Equal(v, 10)
+				_ => t.Fail("expected Int(10)")
+			}
+			match items[1] {
+				.Int(v) => t.Equal(v, 20)
+				_ => t.Fail("expected Int(20)")
+			}
+			t.Assert(items[2].IsNull(), "expected Null[2]")
+			match items[3] {
+				.Int(v) => t.Equal(v, 30)
+				_ => t.Fail("expected Int(30)")
+			}
+		}
+		_ => t.Fail("expected PgValue.Array for ids")
+	}
+}

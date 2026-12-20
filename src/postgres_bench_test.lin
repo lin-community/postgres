@@ -1,0 +1,63 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchDecodeDataRowStream(b: ^testing.Bench) {
+	let stream: List[U8] = []
+	var i: I64 = 0
+	for i < 64 {
+		let fields: List[?List[U8]] = [.Some(StringToBytes("100001")), .Some(StringToBytes("alice@example.com")), .Some(StringToBytes("2026-12-20 12:34:56+00")), .Some(StringToBytes("t")), .Some(StringToBytes("99.95"))]
+		PushBytes(stream, MakeDataRowFrame(fields))
+		i += 1
+	}
+	b.SetBytes(stream.Len())
+	b.Iter(() => {
+		var off: I64 = 0
+		var count: I64 = 0
+		for off < stream.Len() {
+			match DecodeBackendMessage(stream, off) {
+				.Ok(.Some(pair)) => {
+					off += pair.1
+					count += 1
+				}
+				_ => break
+			}
+		}
+		b.Keep(count)
+	})
+}
+
+@Bench
+fun BenchPgRowGetByName(b: ^testing.Bench) {
+	let cols: List[ColumnInfo] = []
+	let fields: List[?List[U8]] = []
+	var i: I64 = 0
+	for i < 16 {
+		cols.Push(ColumnInfo{
+			name: "col_" + I64ToString(i)
+			tableOid: 0 as I32
+			columnAttrNum: (i + 1) as I16
+			typeOid: OID_TEXT
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		})
+		fields.Push(.Some(StringToBytes("value_" + I64ToString(i))))
+		i += 1
+	}
+	let row = PgRow.New(cols, fields)
+	b.Iter(() => {
+		var totalLen: I64 = 0
+		if let .Ok(s) = row.GetStringByName("col_15") {
+			totalLen += s.Len()
+		}
+		if let .Ok(s) = row.GetStringByName("col_8") {
+			totalLen += s.Len()
+		}
+		if let .Ok(s) = row.GetStringByName("col_0") {
+			totalLen += s.Len()
+		}
+		b.Keep(totalLen)
+	})
+}

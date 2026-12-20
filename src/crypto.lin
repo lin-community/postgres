@@ -357,7 +357,6 @@ fun SplitComma(s: String) -> List[String] {
 
 /// Stateful RFC 5802 / RFC 7677 SCRAM-SHA-256 client authenticator.
 pub struct ScramClient {
-	user: String
 	password: String
 	clientNonce: String
 	clientFirstBare: String
@@ -374,7 +373,6 @@ def ScramClient {
 		let bare = "n=" + ScramEscapeUsername(user) + ",r=" + clientNonce
 		let empty: List[U8] = []
 		ScramClient{
-			user: user
 			password: password
 			clientNonce: clientNonce
 			clientFirstBare: bare
