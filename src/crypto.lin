@@ -4,31 +4,19 @@
 //!
 //! Zero OS or networking dependencies; compiles on all Lin targets.
 
+import hmac
 import std.encoding
-import std.hash
 
 // --- Byte & String Conversion Helpers ---
 
 /// Converts a `String` into a fresh `List[U8]` containing its raw bytes.
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
-	out
+	hmac.StringToBytes(s)
 }
 
 /// Converts a `List[U8]` into a `String` preserving all raw bytes.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < bytes.Len() {
-		sb.AppendByte(bytes[i])
-		i += 1
-	}
-	sb.Build()
+	hmac.BytesToString(bytes)
 }
 
 /// Returns a shallow copy of `bytes`.
@@ -44,22 +32,12 @@ pub fun CloneBytes(bytes: List[U8]) -> List[U8] {
 
 /// Encodes `bytes` into a lowercase hexadecimal string.
 pub fun BytesToHex(bytes: List[U8]) -> String {
-	let hex = "0123456789abcdef"
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < bytes.Len() {
-		let v = bytes[i] as I64
-		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
-		sb.AppendByte(hex.ByteAt(v & 15))
-		i += 1
-	}
-	sb.Build()
+	hmac.BytesToHex(bytes)
 }
 
 /// Decodes a hexadecimal string into raw bytes.
 pub fun HexToBytes(s: String) -> List[U8] ! String {
-	let raw = try encoding.HexDecode(s)
-	.Ok(StringToBytes(raw))
+	hmac.HexToBytes(s)
 }
 
 /// Encodes raw bytes using standard Base64 with `=` padding.
@@ -75,19 +53,12 @@ pub fun Base64DecodeBytes(s: String) -> List[U8] ! String {
 
 /// Compares two byte lists in constant time (with respect to contents when lengths match).
 pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
-	var diff: U8 = 0 as U8
-	var i: I64 = 0
-	for i < a.Len() {
-		diff = diff | a[i] ^ b[i]
-		i += 1
-	}
-	diff == 0 as U8
+	hmac.EqualBytes(a, b)
 }
 
 /// Compares two byte lists for equality.
 pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
-	ConstantTimeEqual(a, b)
+	hmac.EqualBytes(a, b)
 }
 
 // --- Pure-Lin RFC 1321 MD5 ---
@@ -206,60 +177,21 @@ pub fun ComputeMd5Password(user: String, password: String, salt: List[U8]) -> St
 	.Ok("md5" + BytesToHex(Md5Bytes(buf)))
 }
 
-// --- Pure-Lin RFC 2104 HMAC-SHA-256 & RFC 2898 PBKDF2-HMAC-SHA-256 ---
+// --- SHA-256 & RFC 2104 HMAC-SHA-256 (delegated to lin-community/hmac) ---
 
-/// Computes the 32-byte SHA-256 digest of raw bytes using `std.hash.Sha256Bytes`.
+/// Computes the 32-byte FIPS 180-4 SHA-256 digest of raw bytes via `hmac.Sha256Bytes`.
 pub fun Sha256OfBytes(data: List[U8]) -> List[U8] {
-	hash.Sha256Bytes(BytesToString(data))
+	hmac.Sha256Bytes(data)
 }
 
 /// Computes the 32-byte RFC 2104 HMAC-SHA-256 of `msg` using raw `key` bytes.
 pub fun HmacSha256Bytes(key: List[U8], msg: List[U8]) -> List[U8] {
-	let blockSize: I64 = 64
-	var kPrime: List[U8] = []
-	if key.Len() > blockSize {
-		kPrime = Sha256OfBytes(key)
-	} else {
-		var ki: I64 = 0
-		for ki < key.Len() {
-			kPrime.Push(key[ki])
-			ki += 1
-		}
-	}
-	for kPrime.Len() < blockSize {
-		kPrime.Push(0 as U8)
-	}
-
-	let inner = StringBuilder.New()
-	var i: I64 = 0
-	for i < blockSize {
-		inner.AppendByte(kPrime[i] ^ 0x36 as U8)
-		i += 1
-	}
-	var mi: I64 = 0
-	for mi < msg.Len() {
-		inner.AppendByte(msg[mi])
-		mi += 1
-	}
-	let innerHash = hash.Sha256Bytes(inner.Build())
-
-	let outer = StringBuilder.New()
-	i = 0
-	for i < blockSize {
-		outer.AppendByte(kPrime[i] ^ 0x5c as U8)
-		i += 1
-	}
-	var hi: I64 = 0
-	for hi < innerHash.Len() {
-		outer.AppendByte(innerHash[hi])
-		hi += 1
-	}
-	hash.Sha256Bytes(outer.Build())
+	hmac.HmacSha256Bytes(key, msg)
 }
 
 /// Computes the 64-character lowercase hex HMAC-SHA-256 digest.
 pub fun HmacSha256Hex(key: List[U8], msg: List[U8]) -> String {
-	BytesToHex(HmacSha256Bytes(key, msg))
+	hmac.BytesToHex(hmac.HmacSha256Bytes(key, msg))
 }
 
 /// Derives `dkLen` bytes via RFC 2898 PBKDF2-HMAC-SHA-256 (`iterations >= 1`).

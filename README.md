@@ -4,7 +4,7 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
 
 ## Features
 
-- **100% Pure Lin (`[pure]`) & Zero External Dependencies**: Built strictly on Lin's standard library (`std.hash`, `std.encoding`, `std.strings`, `std.rand`, `std.net`). No C/libpq FFI required.
+- **100% Pure Lin (`[pure]`) & Zero Third-Party Dependencies**: Pure Lin, depending only on the pure-Lin `lin-community/hmac` 0.1.2 package for SHA-256/HMAC-SHA-256 and byte/hex helpers; built on Lin's standard library (`std.encoding`, `std.strings`, `std.rand`, `std.net`). No C/libpq FFI required. MD5, PBKDF2-HMAC-SHA-256, and the SCRAM-SHA-256 state machine stay local over the shared primitives.
 - **Full PostgreSQL v3.0 Wire Protocol Codec** (target-independent):
   - Frontend messages: `StartupMessage`, `CancelRequest`, `SSLRequest`, `PasswordMessage`, `SASLInitialResponse`, `SASLResponse`, `Query`, `Parse`, `Bind`, `Describe`, `Execute`, `Sync`, `Flush`, `Close`, `Terminate`.
   - Incremental backend message decoder: `Authentication*`, `ParameterStatus`, `BackendKeyData`, `ReadyForQuery`, `RowDescription`, `DataRow`, `CommandComplete`, `EmptyQueryResponse`, `ErrorResponse` / `NoticeResponse` (structured `Severity`, `Code` SQLSTATE, `Message`, `Detail`, `Hint`, etc.), `ParseComplete`, `BindComplete`, `CloseComplete`, `NoData`, `ParameterDescription`, `PortalSuspended`, `NotificationResponse`.
