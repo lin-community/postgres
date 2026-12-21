@@ -23,19 +23,12 @@ pub struct PreparedStatement {
 /// Metadata for a server-side prepared statement created by `PgConn.Prepare`.
 
 fun SendAllWire(stream: net.TcpStream, bytes: List[U8]) -> Unit ! PgError {
-	let data = BytesToString(bytes)
-	var offset: I64 = 0
-	for offset < data.Len() {
-		let sent = match stream.Send(data.Slice(offset, data.Len())) {
-			.Ok(n) => n
-			.Err(e) => return .Err(PgError.Client("postgres: tcp send failed: " + e))
-		}
-		if sent <= 0 {
-			return .Err(PgError.Client("postgres: socket closed during write"))
-		}
-		offset += sent
+	if bytes.Len() == 0 { return .Ok(.()) }
+	let data = String.FromBytes(bytes)
+	match stream.SendAll(data) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(PgError.Client("postgres: tcp send failed: " + e))
 	}
-	.Ok(.())
 }
 
 fun BuildBindInputs(params: List[PgValue]) -> struct(List[I32], List[I16], List[?List[U8]]) {
@@ -158,6 +151,7 @@ def PgConn {
 			.Ok(s) => s
 			.Err(e) => return .Err(PgError.Client("postgres: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
 		}
+		_ = stream.SetNoDelay(true)
 		let timeouts = ResolveStreamTimeouts(config)
 		if timeouts.0 > 0 {
 			stream.SetReadTimeoutMs(timeouts.0)
@@ -181,6 +175,7 @@ def PgConn {
 	/// Runs the PostgreSQL v3.0 startup and authentication handshake over an already-connected `TcpStream`.
 
 	pub fun FromStream(stream: net.TcpStream, config: PgConfig) -> PgConn ! PgError {
+		_ = stream.SetNoDelay(true)
 		let emptyBuf: List[U8] = []
 		let params: Map[String, String] = [:]
 		let notices: List[PgError] = []
@@ -354,14 +349,17 @@ def PgConn {
 	}
 
 	fun CompactReadBuf(var self) {
-		let rem = self.readBuf.Len() - self.readPos
+		let total = self.readBuf.Len()
+		let rem = total - self.readPos
 		if rem <= 0 {
 			self.readBuf.Clear()
 			self.readPos = 0
 			return
 		}
-		if self.readPos >= READ_BUF_COMPACT_THRESHOLD && self.readPos * 2 >= self.readBuf.Len() {
-			self.readBuf = SliceByteList(self.readBuf, self.readPos, self.readBuf.Len())
+		if self.readPos >= READ_BUF_COMPACT_THRESHOLD && self.readPos * 2 >= total {
+			let compacted: List[U8] = List[U8].WithCapacity(rem)
+			compacted.AppendSlice(self.readBuf[self.readPos..total])
+			self.readBuf = compacted
 			self.readPos = 0
 		}
 	}
@@ -394,7 +392,7 @@ def PgConn {
 						self.ForceClose()
 						return .Err(PgError.Client("postgres: unexpected EOF from server"))
 					}
-					AppendStringBytes(self.readBuf, chunk)
+					self.readBuf.AppendSlice(chunk.Bytes())
 				}
 			}
 		}
@@ -653,6 +651,7 @@ def PgConn {
 			.Ok(s) => s
 			.Err(e) => return .Err(PgError.Client("postgres: failed to connect for cancel: " + e))
 		}
+		_ = cancelStream.SetNoDelay(true)
 		defer {
 			cancelStream.Close()
 		}

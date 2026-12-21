@@ -11,21 +11,25 @@ import std.encoding
 
 /// Converts a `String` into a fresh `List[U8]` containing its raw bytes.
 pub fun StringToBytes(s: String) -> List[U8] {
-	hmac.StringToBytes(s)
+	let len = s.Len()
+	let out: List[U8] = List[U8].WithCapacity(len)
+	if len > 0 {
+		out.AppendSlice(s.Bytes())
+	}
+	out
 }
 
 /// Converts a `List[U8]` into a `String` preserving all raw bytes.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	hmac.BytesToString(bytes)
+	String.FromBytes(bytes)
 }
 
 /// Returns a shallow copy of `bytes`.
 pub fun CloneBytes(bytes: List[U8]) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < bytes.Len() {
-		out.Push(bytes[i])
-		i += 1
+	let n = bytes.Len()
+	let out: List[U8] = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(bytes[0..n])
 	}
 	out
 }

@@ -101,31 +101,16 @@ fun PushCStringChecked(buf: List[U8], s: String, fieldName: String) -> Unit ! St
 	.Ok(.())
 }
 
-/// Appends all bytes of `s` to `buf`.
-///
-/// WORKAROUND(lin): std `List[T]` has no bulk append/preallocation API yet
-/// (see `LIN_ISSUES.md` ISSUE-019), so the bytes are appended in a tight loop.
-/// Replace with a bulk list append once std exposes one.
+/// Appends all bytes of `s` to `buf` in one bulk copy.
 fun AppendStringBytes(buf: List[U8], s: String) {
-	let bytes = s.Bytes()
-	let n = bytes.Len()
-	var i: I64 = 0
-	for i < n {
-		buf.Push(bytes[i])
-		i += 1
-	}
+	if s.Len() == 0 { return }
+	buf.AppendSlice(s.Bytes())
 }
 
-/// Appends all bytes of `src` to `buf`.
-///
-/// WORKAROUND(lin): see `LIN_ISSUES.md` ISSUE-019 (no std `List[T]` bulk append).
+/// Appends all bytes of `src` to `buf` in one bulk copy.
 fun AppendBytes(buf: List[U8], src: List[U8]) {
-	let n = src.Len()
-	var i: I64 = 0
-	for i < n {
-		buf.Push(src[i])
-		i += 1
-	}
+	if src.Len() == 0 { return }
+	buf.AppendSlice(src[0..src.Len()])
 }
 
 fun PushCString(buf: List[U8], s: String) {
@@ -155,30 +140,31 @@ fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! 
 	var i = start
 	for i < end {
 		if buf[i] == 0 as U8 {
-			let sb = StringBuilder.New()
-			var j = start
-			for j < i {
-				sb.AppendByte(buf[j])
-				j += 1
-			}
-			return .Ok(.(sb.Build(), i + 1))
+			let s = if i > start { String.FromBytes(buf[start..i]) } else { "" }
+			return .Ok(.(s, i + 1))
 		}
 		i += 1
 	}
 	.Err("postgres: unterminated C-string in wire message")
 }
 
-/// Returns a fresh copy of `buf[start..end)`.
-///
-/// WORKAROUND(lin): see `LIN_ISSUES.md` ISSUE-019 (no std `List[T]` bulk copy/prealloc).
+/// Returns a fresh copy of `buf[start..end)` using a single bulk copy.
 fun SliceByteList(buf: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
-	var i = if start < 0 { 0 } else { start }
-	let limit = if end > buf.Len() { buf.Len() } else { end }
-	for i < limit {
-		out.Push(buf[i])
-		i += 1
+	let n = buf.Len()
+	var s = if start < 0 { 0 } else { start }
+	if s > n {
+		s = n
 	}
+	let limit = if end > n {
+		n
+	} else if end < 0 {
+		0
+	} else {
+		end
+	}
+	if limit <= s { return [] }
+	let out: List[U8] = List[U8].WithCapacity(limit - s)
+	out.AppendSlice(buf[s..limit])
 	out
 }
 

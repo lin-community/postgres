@@ -144,28 +144,19 @@ fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
 		}
 		srv.SetReadTimeoutMs(10000)
 		srv.SetWriteTimeoutMs(10000)
+		_ = srv.SetNoDelay(true)
 		var ok = true
 		for {
 			match srv.Recv(65536) {
 				.Ok(chunk) => {
 					if chunk.Len() == 0 { break }
-					var sent: I64 = 0
-					for sent < chunk.Len() {
-						match srv.Send(chunk.Slice(sent, chunk.Len())) {
-							.Ok(n) => {
-								if n <= 0 {
-									ok = false
-									break
-								}
-								sent += n
-							}
-							.Err(_) => {
-								ok = false
-								break
-							}
+					match srv.SendAll(chunk) {
+						.Ok(_) => {}
+						.Err(_) => {
+							ok = false
+							break
 						}
 					}
-					if !ok { break }
 				}
 				.Err(_) => break
 			}
@@ -186,6 +177,7 @@ fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
 	}
 	stream.SetReadTimeoutMs(10000)
 	stream.SetWriteTimeoutMs(10000)
+	_ = stream.SetNoDelay(true)
 	let payload = BenchMakeBytes(65536)
 	let fields: List[?List[U8]] = [.Some(payload)]
 	let frame = MakeDataRowFrame(fields)
