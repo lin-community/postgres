@@ -42,13 +42,15 @@ pub fun HexToBytes(s: String) -> List[U8] ! String {
 
 /// Encodes raw bytes using standard Base64 with `=` padding.
 pub fun Base64EncodeBytes(bytes: List[U8]) -> String {
-	encoding.Base64Encode(BytesToString(bytes))
+	encoding.Base64Encode(bytes.AsSlice())
 }
 
 /// Decodes a standard Base64 string into raw bytes.
 pub fun Base64DecodeBytes(s: String) -> List[U8] ! String {
-	let raw = try encoding.Base64Decode(s)
-	.Ok(StringToBytes(raw))
+	match encoding.Base64Decode(s) {
+		.Ok(raw) => .Ok(raw)
+		.Err(e) => .Err(e.ToString())
+	}
 }
 
 /// Compares two byte lists in constant time (with respect to contents when lengths match).

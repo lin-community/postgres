@@ -7,6 +7,7 @@
 
 import std.net
 import std.rand
+import std.time
 
 const READ_BUF_COMPACT_THRESHOLD: I64 = 4096
 const TCP_RECV_CHUNK_SIZE: I64 = 16384
@@ -22,13 +23,14 @@ pub struct PreparedStatement {
 
 /// Metadata for a server-side prepared statement created by `PgConn.Prepare`.
 
-fun SendAllWire(stream: net.TcpStream, bytes: List[U8]) -> Unit ! PgError {
-	let data = BytesToString(bytes)
+fun SendAllWire(var stream: net.TcpStream, bytes: List[U8]) -> Unit ! PgError {
+	let slice = bytes.AsSlice()
+	let total = slice.Len()
 	var offset: I64 = 0
-	for offset < data.Len() {
-		let sent = match stream.Send(data.Slice(offset, data.Len())) {
+	for offset < total {
+		let sent = match stream.Write(slice[offset..total]) {
 			.Ok(n) => n
-			.Err(e) => return .Err(PgError.Client("postgres: tcp send failed: " + e))
+			.Err(e) => return .Err(PgError.Client("postgres: tcp send failed: " + e.ToString()))
 		}
 		if sent <= 0 {
 			return .Err(PgError.Client("postgres: socket closed during write"))
@@ -87,7 +89,7 @@ fun ContainsString(items: List[String], target: String) -> Bool {
 }
 
 fun ValidateSslMode(sslMode: String) -> Unit ! PgError {
-	let mode = sslMode.Trim().ToLower()
+	let mode = sslMode.Trim().ToAsciiLower()
 	if mode == "" || mode == "disable" || mode == "allow" || mode == "prefer" {
 		return .Ok(.())
 	}
@@ -150,20 +152,27 @@ def PgConn {
 	pub fun Connect(config: PgConfig) -> PgConn ! PgError {
 		try ValidateSslMode(config.sslMode)
 		try ValidateStartupConfig(config)
-		let ip = match net.ResolveHost(config.host) {
-			.Ok(addr) => addr
-			.Err(e) => return .Err(PgError.Client("postgres: failed to resolve host '" + config.host + "': " + e))
+		if config.port <= 0 || config.port > 65535 {
+			return .Err(PgError.Client("postgres: port out of range (1..65535)"))
 		}
-		var stream = match net.TcpStream.Connect(ip, config.port) {
+		let addrs = match net.Resolve(config.host) {
+			.Ok(list) => list
+			.Err(e) => return .Err(PgError.Client("postgres: failed to resolve host '" + config.host + "': " + e.ToString()))
+		}
+		if addrs.Len() == 0 {
+			return .Err(PgError.Client("postgres: failed to resolve host '" + config.host + "': no addresses"))
+		}
+		let addr = net.SocketAddr.New(addrs[0], config.port as U16)
+		var stream = match net.TcpStream.Connect(addr) {
 			.Ok(s) => s
-			.Err(e) => return .Err(PgError.Client("postgres: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
+			.Err(e) => return .Err(PgError.Client("postgres: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e.ToString()))
 		}
 		let timeouts = ResolveStreamTimeouts(config)
 		if timeouts.0 > 0 {
-			stream.SetReadTimeoutMs(timeouts.0)
+			stream.SetReadTimeout(time.Duration.FromMillis(timeouts.0))
 		}
 		if timeouts.1 > 0 {
-			stream.SetWriteTimeoutMs(timeouts.1)
+			stream.SetWriteTimeout(time.Duration.FromMillis(timeouts.1))
 		}
 		PgConn.FromStream(stream, config)
 	}
@@ -346,7 +355,7 @@ def PgConn {
 
 	fun WriteWire(var self, bytes: List[U8]) -> Unit ! PgError {
 		if self.closed { return .Err(PgError.Client("postgres: connection is closed")) }
-		if let .Err(e) = SendAllWire(self.stream, bytes) {
+		if let .Err(e) = SendAllWire(var self.stream, bytes) {
 			self.ForceClose()
 			return .Err(e)
 		}
@@ -383,18 +392,17 @@ def PgConn {
 					return .Ok(pair.0)
 				}
 				.None => {
-					let chunk = match self.stream.Recv(TCP_RECV_CHUNK_SIZE) {
-						.Ok(c) => c
+					let got = match self.stream.Read(self.readBuf, TCP_RECV_CHUNK_SIZE) {
+						.Ok(n) => n
 						.Err(e) => {
 							self.ForceClose()
-							return .Err(PgError.Client("postgres: tcp recv failed: " + e))
+							return .Err(PgError.Client("postgres: tcp recv failed: " + e.ToString()))
 						}
 					}
-					if chunk.Len() == 0 {
+					if got == 0 {
 						self.ForceClose()
 						return .Err(PgError.Client("postgres: unexpected EOF from server"))
 					}
-					AppendStringBytes(self.readBuf, chunk)
 				}
 			}
 		}
@@ -423,7 +431,7 @@ def PgConn {
 
 	pub fun Close(var self) {
 		if !self.closed {
-			_ = SendAllWire(self.stream, EncodeTerminate())
+			_ = SendAllWire(var self.stream, EncodeTerminate())
 			self.closed = true
 			self.stream.Close()
 		}
@@ -645,18 +653,25 @@ def PgConn {
 		if self.processId == 0 as I32 && self.secretKey == 0 as I32 {
 			return .Err(PgError.Client("postgres: server did not provide BackendKeyData for cancellation"))
 		}
-		let ip = match net.ResolveHost(self.config.host) {
-			.Ok(addr) => addr
-			.Err(e) => return .Err(PgError.Client("postgres: failed to resolve host for cancel: " + e))
+		if self.config.port <= 0 || self.config.port > 65535 {
+			return .Err(PgError.Client("postgres: port out of range for cancel"))
 		}
-		var cancelStream = match net.TcpStream.Connect(ip, self.config.port) {
+		let addrs = match net.Resolve(self.config.host) {
+			.Ok(list) => list
+			.Err(e) => return .Err(PgError.Client("postgres: failed to resolve host for cancel: " + e.ToString()))
+		}
+		if addrs.Len() == 0 {
+			return .Err(PgError.Client("postgres: failed to resolve host for cancel: no addresses"))
+		}
+		let addr = net.SocketAddr.New(addrs[0], self.config.port as U16)
+		var cancelStream = match net.TcpStream.Connect(addr) {
 			.Ok(s) => s
-			.Err(e) => return .Err(PgError.Client("postgres: failed to connect for cancel: " + e))
+			.Err(e) => return .Err(PgError.Client("postgres: failed to connect for cancel: " + e.ToString()))
 		}
 		defer {
 			cancelStream.Close()
 		}
-		SendAllWire(cancelStream, EncodeCancelRequest(self.processId, self.secretKey))
+		SendAllWire(var cancelStream, EncodeCancelRequest(self.processId, self.secretKey))
 	}
 }
 
@@ -773,14 +788,16 @@ def PgPool {
 				return
 			}
 			for (*st).idle.Len() > 0 {
-				var conn = (*st).idle.Pop()
-				if !conn.IsClosed() {
-					let cid = (*st).nextConnId
-					(*st).nextConnId += 1
-					conn.poolId = cid
-					(*st).activeIds.Add(cid)
-					*reused = .Some(conn)
-					return
+				if let .Some(popped) = (*st).idle.Pop() {
+					var conn = popped
+					if !conn.IsClosed() {
+						let cid = (*st).nextConnId
+						(*st).nextConnId += 1
+						conn.poolId = cid
+						(*st).activeIds.Add(cid)
+						*reused = .Some(conn)
+						return
+					}
 				}
 			}
 			if (*st).activeIds.Len() >= (*st).maxConns {
@@ -916,7 +933,9 @@ def PgPool {
 		self.state.With((st) => {
 			(*st).closed = true
 			for (*st).idle.Len() > 0 {
-				toClose.Push((*st).idle.Pop())
+				if let .Some(conn) = (*st).idle.Pop() {
+					toClose.Push(conn)
+				}
 			}
 		})
 		var i: I64 = 0

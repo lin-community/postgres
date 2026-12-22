@@ -2,6 +2,7 @@
 
 import std.net
 import std.testing
+import std.time
 
 fun BenchMakeBytes(count: I64) -> List[U8] {
 	let out: List[U8] = []
@@ -128,7 +129,7 @@ fun BenchDecodeDataRow64KB(b: ^testing.Bench) {
 
 @Bench
 fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(_) => return
 	}
@@ -138,26 +139,29 @@ fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = srvDone <- "accept failed: " + e
+				_ = srvDone <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(10000)
-		srv.SetWriteTimeoutMs(10000)
+		srv.SetReadTimeout(time.Duration.FromMillis(10000))
+		srv.SetWriteTimeout(time.Duration.FromMillis(10000))
 		var ok = true
+		let rx: List[U8] = []
 		for {
-			match srv.Recv(65536) {
-				.Ok(chunk) => {
-					if chunk.Len() == 0 { break }
+			rx.Clear()
+			match srv.Read(rx, 65536) {
+				.Ok(n) => {
+					if n == 0 { break }
+					let slice = rx.AsSlice()
 					var sent: I64 = 0
-					for sent < chunk.Len() {
-						match srv.Send(chunk.Slice(sent, chunk.Len())) {
-							.Ok(n) => {
-								if n <= 0 {
+					for sent < n {
+						match srv.Write(slice[sent..n]) {
+							.Ok(w) => {
+								if w <= 0 {
 									ok = false
 									break
 								}
-								sent += n
+								sent += w
 							}
 							.Err(_) => {
 								ok = false
@@ -175,7 +179,7 @@ fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
 		l.Close()
 		_ = srvDone <- (if ok { "ok" } else { "err" })
 	}
-	var stream = match net.TcpStream.Connect("127.0.0.1", port) {
+	var stream = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
 		.Ok(s) => s
 		.Err(_) => {
 			let l0 = listener
@@ -184,15 +188,17 @@ fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
 			return
 		}
 	}
-	stream.SetReadTimeoutMs(10000)
-	stream.SetWriteTimeoutMs(10000)
+	stream.SetReadTimeout(time.Duration.FromMillis(10000))
+	stream.SetWriteTimeout(time.Duration.FromMillis(10000))
 	let payload = BenchMakeBytes(65536)
 	let fields: List[?List[U8]] = [.Some(payload)]
 	let frame = MakeDataRowFrame(fields)
 	let frameLen = frame.Len()
+	let clientRx: List[U8] = []
 	b.SetBytes(frameLen)
 	b.Iter(() => {
-		match SendAllWire(stream, frame) {
+		var s = stream
+		match SendAllWire(var s, frame) {
 			.Ok(_) => {}
 			.Err(_) => {
 				b.Keep(0)
@@ -201,10 +207,11 @@ fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
 		}
 		var got: I64 = 0
 		for got < frameLen {
-			match stream.Recv(65536) {
-				.Ok(chunk) => {
-					if chunk.Len() == 0 { break }
-					got += chunk.Len()
+			clientRx.Clear()
+			match s.Read(clientRx, 65536) {
+				.Ok(n) => {
+					if n == 0 { break }
+					got += n
 				}
 				.Err(_) => break
 			}

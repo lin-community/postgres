@@ -360,8 +360,7 @@ fun ParseUrlUserInfo(authority: String, var cfg: PgConfig) -> String ! String {
 
 	let userInfo = authority.Slice(0, lastAt)
 	let hostPort = authority.Slice(lastAt + 1, authority.Len())
-	let colonIdx = userInfo.IndexOf(":")
-	if colonIdx >= 0 {
+	if let .Some(colonIdx) = userInfo.IndexOf(":") {
 		let uDec = try PercentDecode(userInfo.Slice(0, colonIdx))
 		let pDec = try PercentDecode(userInfo.Slice(colonIdx + 1, userInfo.Len()))
 		if uDec != "" {
@@ -380,7 +379,10 @@ fun ParseUrlUserInfo(authority: String, var cfg: PgConfig) -> String ! String {
 fun ParseUrlHostPort(hostPort: String, var cfg: PgConfig) -> Unit ! String {
 	if hostPort.Len() == 0 { return .Ok(.()) }
 	if hostPort.StartsWith("[") {
-		let closeBracket = hostPort.IndexOf("]")
+		let closeBracket = match hostPort.IndexOf("]") {
+			.Some(idx) => idx
+			.None => return .Err("postgres: malformed bracketed IPv6 host in URL")
+		}
 		if closeBracket <= 1 {
 			return .Err("postgres: malformed bracketed IPv6 host in URL")
 		}
@@ -394,8 +396,7 @@ fun ParseUrlHostPort(hostPort: String, var cfg: PgConfig) -> Unit ! String {
 		}
 		return .Ok(.())
 	}
-	let colonIdx = hostPort.IndexOf(":")
-	if colonIdx >= 0 {
+	if let .Some(colonIdx) = hostPort.IndexOf(":") {
 		let h = try PercentDecode(hostPort.Slice(0, colonIdx))
 		if h != "" {
 			cfg.host = h
@@ -420,16 +421,19 @@ fun ParseUrlQueryParams(queryPart: String, var cfg: PgConfig) -> Unit ! String {
 	for pi < pairs.Len() {
 		let pair = pairs[pi]
 		if pair != "" {
-			let eq = pair.IndexOf("=")
-			let rawK = if eq >= 0 { pair.Slice(0, eq) } else { pair }
-			let rawV = if eq >= 0 { pair.Slice(eq + 1, pair.Len()) } else { "" }
+			var rawK = pair
+			var rawV = ""
+			if let .Some(eq) = pair.IndexOf("=") {
+				rawK = pair.Slice(0, eq)
+				rawV = pair.Slice(eq + 1, pair.Len())
+			}
 			let k = try PercentDecode(rawK)
 			let v = try PercentDecode(rawV)
-			let lk = k.ToLower()
+			let lk = k.ToAsciiLower()
 			if lk == "application_name" {
 				cfg.applicationName = v
 			} else if lk == "sslmode" {
-				cfg.sslMode = v.ToLower()
+				cfg.sslMode = v.ToAsciiLower()
 			} else if lk == "connect_timeout" {
 				match I64.Parse(v) {
 					.Some(secs) => {
@@ -470,7 +474,7 @@ fun ParseUrlQueryParams(queryPart: String, var cfg: PgConfig) -> Unit ! String {
 /// `postgres://[user[:password]@][host][:port][/database][?param1=val1&param2=val2]`
 pub fun ParseConnUrl(url: String) -> PgConfig ! String {
 	let trimmed = url.Trim()
-	let lower = trimmed.ToLower()
+	let lower = trimmed.ToAsciiLower()
 	var rest = ""
 	if lower.StartsWith("postgres://") {
 		rest = trimmed.Slice(11, trimmed.Len())
@@ -482,18 +486,16 @@ pub fun ParseConnUrl(url: String) -> PgConfig ! String {
 
 	var cfg = PgConfig.Default()
 
-	let qIdx = rest.IndexOf("?")
 	var queryPart = ""
 	var beforeQuery = rest
-	if qIdx >= 0 {
+	if let .Some(qIdx) = rest.IndexOf("?") {
 		beforeQuery = rest.Slice(0, qIdx)
 		queryPart = rest.Slice(qIdx + 1, rest.Len())
 	}
 
-	let slashIdx = beforeQuery.IndexOf("/")
 	var authority = beforeQuery
 	var dbRaw = ""
-	if slashIdx >= 0 {
+	if let .Some(slashIdx) = beforeQuery.IndexOf("/") {
 		authority = beforeQuery.Slice(0, slashIdx)
 		dbRaw = beforeQuery.Slice(slashIdx + 1, beforeQuery.Len())
 	}
@@ -853,10 +855,10 @@ pub fun DecodePgTextArray(text: String, elemOid: I32) -> List[PgValue] ! String 
 			}
 		}
 		let raw = sb.Build()
-		if !quoted && raw.ToUpper() == "NULL" {
+		if !quoted && raw.ToAsciiUpper() == "NULL" {
 			out.Push(.Null)
 		} else if elemOid == OID_BOOL {
-			let l = raw.ToLower()
+			let l = raw.ToAsciiLower()
 			out.Push(.Bool(l == "t" || l == "true" || l == "1"))
 		} else if elemOid == OID_INT4 || elemOid == OID_INT8 {
 			match I64.Parse(raw) {
@@ -1105,7 +1107,7 @@ def PgRow {
 	pub fun GetF64(self, idx: I64) -> F64 ! String {
 		let s = try self.GetString(idx)
 		let t = s.Trim()
-		let lower = t.ToLower()
+		let lower = t.ToAsciiLower()
 		if lower == "nan" { return .Ok(0.0 / 0.0) }
 		if lower == "infinity" || lower == "inf" { return .Ok(1.0 / 0.0) }
 		if lower == "-infinity" || lower == "-inf" { return .Ok(-1.0 / 0.0) }
@@ -1123,7 +1125,7 @@ def PgRow {
 			if bs.Len() != 1 { return .Err("postgres: invalid binary BOOL length") }
 			return .Ok(bs[0] != 0 as U8)
 		}
-		let lower = BytesToString(bs).Trim().ToLower()
+		let lower = BytesToString(bs).Trim().ToAsciiLower()
 		if lower == "t" || lower == "true" || lower == "1" || lower == "yes" || lower == "on" {
 			return .Ok(true)
 		}
