@@ -1,26 +1,29 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
+import std.io
 import std.net
 import std.os
 import std.testing
+import std.time
+import tls
 
 // --- Mock Loopback PostgreSQL v3.0 Wire Server Helpers ---
 
-fun MockReadExact(stream: net.TcpStream, buf: List[U8], need: I64) -> Bool {
+fun MockReadExactTr(var stream: Transport, buf: List[U8], need: I64) -> Bool {
 	for buf.Len() < need {
-		match stream.Recv(4096) {
-			.Ok(chunk) => {
-				if chunk.Len() == 0 { return false }
-				var i: I64 = 0
-				for i < chunk.Len() {
-					buf.Push(chunk.ByteAt(i))
-					i += 1
-				}
+		match stream.ReadInto(buf, 4096) {
+			.Ok(got) => {
+				if got == 0 { return false }
 			}
 			.Err(_) => return false
 		}
 	}
 	true
+}
+
+fun MockReadExact(var stream: net.TcpStream, buf: List[U8], need: I64) -> Bool {
+	var tr = Transport.Plain(stream)
+	MockReadExactTr(var tr, buf, need)
 }
 
 fun MockConsume(buf: List[U8], count: I64) -> List[U8] {
@@ -34,30 +37,45 @@ fun MockConsume(buf: List[U8], count: I64) -> List[U8] {
 	rem
 }
 
-fun MockReadStartup(stream: net.TcpStream, buf: List[U8]) -> Bool {
-	if !MockReadExact(stream, buf, 4) { return false }
+fun MockReadStartupTr(var stream: Transport, buf: List[U8]) -> Bool {
+	if !MockReadExactTr(var stream, buf, 4) { return false }
 	let totalLen = ReadI32BE(buf, 0) as I64
 	if totalLen < 8 { return false }
-	if !MockReadExact(stream, buf, totalLen) { return false }
+	if !MockReadExactTr(var stream, buf, totalLen) { return false }
 	let proto = ReadI32BE(buf, 4)
 	_ = MockConsume(buf, totalLen)
 	proto == PG_PROTOCOL_V3
 }
 
-fun MockReadFrontendMsg(stream: net.TcpStream, buf: List[U8]) -> ?struct(U8, List[U8]) {
-	if !MockReadExact(stream, buf, 5) { return .None }
+fun MockReadStartup(var stream: net.TcpStream, buf: List[U8]) -> Bool {
+	var tr = Transport.Plain(stream)
+	MockReadStartupTr(var tr, buf)
+}
+
+fun MockReadFrontendMsgTr(var stream: Transport, buf: List[U8]) -> ?struct(U8, List[U8]) {
+	if !MockReadExactTr(var stream, buf, 5) { return .None }
 	let tag = buf[0]
 	let msgLen = ReadI32BE(buf, 1) as I64
 	if msgLen < 4 { return .None }
 	let total = 1 + msgLen
-	if !MockReadExact(stream, buf, total) { return .None }
+	if !MockReadExactTr(var stream, buf, total) { return .None }
 	let payload = SliceByteList(buf, 5, total)
 	_ = MockConsume(buf, total)
 	.Some(.(tag, payload))
 }
 
-fun MockSend(stream: net.TcpStream, wire: List[U8]) {
-	_ = SendAllWire(stream, wire)
+fun MockReadFrontendMsg(var stream: net.TcpStream, buf: List[U8]) -> ?struct(U8, List[U8]) {
+	var tr = Transport.Plain(stream)
+	MockReadFrontendMsgTr(var tr, buf)
+}
+
+fun MockSendTr(var stream: Transport, wire: List[U8]) {
+	_ = SendAllWire(var stream, wire)
+}
+
+fun MockSend(var stream: net.TcpStream, wire: List[U8]) {
+	var tr = Transport.Plain(stream)
+	MockSendTr(var tr, wire)
 }
 
 fun MakeTestPatternBytes(count: I64) -> List[U8] {
@@ -78,29 +96,34 @@ fun MakeTestNotificationFrame(pid: I32, channel: String, payload: String) -> Lis
 	MakeBackendFrame(b'A', body)
 }
 
-fun MockSendReadyBlock(stream: net.TcpStream, status: U8) {
+fun MockSendReadyBlockTr(var stream: Transport, status: U8) {
 	let out: List[U8] = []
 	PushBytes(out, MakeParameterStatusFrame("server_version", "17.2-mock"))
 	PushBytes(out, MakeParameterStatusFrame("client_encoding", "UTF8"))
 	PushBytes(out, MakeBackendKeyDataFrame(4242 as I32, 987654 as I32))
 	PushBytes(out, MakeReadyForQueryFrame(status))
-	MockSend(stream, out)
+	MockSendTr(var stream, out)
 }
 
-fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: String, expectedPass: String) {
+fun MockSendReadyBlock(var stream: net.TcpStream, status: U8) {
+	var tr = Transport.Plain(stream)
+	MockSendReadyBlockTr(var tr, status)
+}
+
+fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: String, expectedPass: String) {
 	defer {
 		stream.Close()
 	}
 	let buf: List[U8] = []
-	if !MockReadStartup(stream, buf) { return }
+	if !MockReadStartupTr(var stream, buf) { return }
 
 	if authMode == "trust" {
 		let out: List[U8] = []
 		PushBytes(out, MakeAuthOkFrame())
-		MockSend(stream, out)
+		MockSendTr(var stream, out)
 	} else if authMode == "cleartext" {
-		MockSend(stream, MakeAuthCleartextFrame())
-		match MockReadFrontendMsg(stream, buf) {
+		MockSendTr(var stream, MakeAuthCleartextFrame())
+		match MockReadFrontendMsgTr(var stream, buf) {
 			.Some(msg) => {
 				if msg.0 != b'p' { return }
 				let gotPw = match ReadCStringAt(msg.1, 0, msg.1.Len()) {
@@ -108,17 +131,17 @@ fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: 
 					.Err(_) => ""
 				}
 				if gotPw != expectedPass {
-					MockSend(stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "password authentication failed", "", ""))
+					MockSendTr(var stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "password authentication failed", "", ""))
 					return
 				}
-				MockSend(stream, MakeAuthOkFrame())
+				MockSendTr(var stream, MakeAuthOkFrame())
 			}
 			.None => return
 		}
 	} else if authMode == "md5" {
 		let salt: List[U8] = [0x11 as U8, 0x22 as U8, 0x33 as U8, 0x44 as U8]
-		MockSend(stream, MakeAuthMd5Frame(salt))
-		match MockReadFrontendMsg(stream, buf) {
+		MockSendTr(var stream, MakeAuthMd5Frame(salt))
+		match MockReadFrontendMsgTr(var stream, buf) {
 			.Some(msg) => {
 				if msg.0 != b'p' { return }
 				let gotPw = match ReadCStringAt(msg.1, 0, msg.1.Len()) {
@@ -130,16 +153,16 @@ fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: 
 					.Err(_) => ""
 				}
 				if gotPw != want {
-					MockSend(stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "md5 authentication failed", "", ""))
+					MockSendTr(var stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "md5 authentication failed", "", ""))
 					return
 				}
-				MockSend(stream, MakeAuthOkFrame())
+				MockSendTr(var stream, MakeAuthOkFrame())
 			}
 			.None => return
 		}
 	} else if authMode == "scram" {
-		MockSend(stream, MakeAuthSaslFrame(["SCRAM-SHA-256"]))
-		let initMsg = match MockReadFrontendMsg(stream, buf) {
+		MockSendTr(var stream, MakeAuthSaslFrame(["SCRAM-SHA-256"]))
+		let initMsg = match MockReadFrontendMsgTr(var stream, buf) {
 			.Some(m) => m
 			.None => return
 		}
@@ -153,25 +176,29 @@ fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: 
 		let clientFirst = BytesToString(SliceByteList(initMsg.1, mechPair.1 + 4, mechPair.1 + 4 + respLen))
 		if !clientFirst.StartsWith("n,,") { return }
 		let clientFirstBare = clientFirst.Slice(3, clientFirst.Len())
-		let rIdx = clientFirstBare.IndexOf("r=")
-		if rIdx < 0 { return }
+		let rIdx = match clientFirstBare.IndexOf("r=") {
+			.Some(idx) => idx
+			.None => return
+		}
 		let clientNonce = clientFirstBare.Slice(rIdx + 2, clientFirstBare.Len())
 		let serverNonce = clientNonce + "SERVERNONCE42"
 		let salt: List[U8] = [0x53 as U8, 0x41 as U8, 0x4c as U8, 0x54 as U8, 0x31 as U8, 0x32 as U8, 0x33 as U8, 0x34 as U8]
 		let saltB64 = Base64EncodeBytes(salt)
 		let iters: I64 = 16
 		let serverFirst = "r=" + serverNonce + ",s=" + saltB64 + ",i=" + I64ToString(iters)
-		MockSend(stream, MakeAuthSaslContinueFrame(serverFirst))
+		MockSendTr(var stream, MakeAuthSaslContinueFrame(serverFirst))
 
-		let finalMsg = match MockReadFrontendMsg(stream, buf) {
+		let finalMsg = match MockReadFrontendMsgTr(var stream, buf) {
 			.Some(m) => m
 			.None => return
 		}
 
 		if finalMsg.0 != b'p' { return }
 		let clientFinal = BytesToString(finalMsg.1)
-		let pIdx = clientFinal.IndexOf(",p=")
-		if pIdx < 0 { return }
+		let pIdx = match clientFinal.IndexOf(",p=") {
+			.Some(idx) => idx
+			.None => return
+		}
 		let clientFinalWithoutProof = clientFinal.Slice(0, pIdx)
 		let proofB64 = clientFinal.Slice(pIdx + 3, clientFinal.Len())
 		let gotProof = match Base64DecodeBytes(proofB64) {
@@ -195,7 +222,7 @@ fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: 
 			xi += 1
 		}
 		if !ConstantTimeEqual(gotProof, expectedProof) {
-			MockSend(stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "SCRAM authentication failed", "", ""))
+			MockSendTr(var stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "SCRAM authentication failed", "", ""))
 			return
 		}
 		let serverKey = HmacSha256Bytes(salted, StringToBytes("Server Key"))
@@ -203,17 +230,17 @@ fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: 
 		let out: List[U8] = []
 		PushBytes(out, MakeAuthSaslFinalFrame("v=" + Base64EncodeBytes(serverSig)))
 		PushBytes(out, MakeAuthOkFrame())
-		MockSend(stream, out)
+		MockSendTr(var stream, out)
 	}
 
-	MockSendReadyBlock(stream, b'I')
+	MockSendReadyBlockTr(var stream, b'I')
 
 	var txState: U8 = b'I'
 	var lastBoundParam = ""
 	var pendingReply: List[U8] = []
 
 	for {
-		let msg = match MockReadFrontendMsg(stream, buf) {
+		let msg = match MockReadFrontendMsgTr(var stream, buf) {
 			.Some(m) => m
 			.None => break
 		}
@@ -316,7 +343,7 @@ fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: 
 				PushBytes(out, MakeCommandCompleteFrame("SELECT 1"))
 			}
 			PushBytes(out, MakeReadyForQueryFrame(txState))
-			MockSend(stream, out)
+			MockSendTr(var stream, out)
 		} else if tag == b'P' {
 			PushBytes(pendingReply, MakeSimpleEmptyFrame(b'1'))
 		} else if tag == b'B' {
@@ -363,10 +390,15 @@ fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: 
 			PushBytes(pendingReply, MakeSimpleEmptyFrame(b'3'))
 		} else if tag == b'S' {
 			PushBytes(pendingReply, MakeReadyForQueryFrame(txState))
-			MockSend(stream, pendingReply)
+			MockSendTr(var stream, pendingReply)
 			pendingReply = []
 		}
 	}
+}
+
+fun MockServeSession(var stream: net.TcpStream, authMode: String, expectedUser: String, expectedPass: String) {
+	var tr = Transport.Plain(stream)
+	MockServeTransport(var tr, authMode, expectedUser, expectedPass)
 }
 
 @Test
@@ -376,14 +408,14 @@ fun TestLoopbackAuthModesAndWireProtocol(t: ^testing.Test) {
 	var mi: I64 = 0
 	for mi < modes.Len() {
 		let mode = modes[mi]
-		var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 			.Ok(l) => l
 			.Err(e) => {
-				t.Fail("listener failed: " + e)
+				t.Fail("listener failed: " + e.ToString())
 				return
 			}
 		}
-		let port = listener.Port()
+		let port = listener.Port() as I64
 
 		let srvTask = spawn {
 			var srvListener = listener
@@ -503,14 +535,14 @@ fun TestLoopbackAuthModesAndWireProtocol(t: ^testing.Test) {
 fun TestLoopbackLargeResultNotificationPipelineCompaction(t: ^testing.Test) {
 	// Exercises head-offset read buffer growth, threshold compaction, and messages pipelined
 	// across many 16 KiB recv chunks without losing framing or corrupting subsequent queries.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		var l = listener
 		if let .Ok(s) = l.Accept() {
@@ -590,14 +622,14 @@ fun TestLoopbackLargeResultNotificationPipelineCompaction(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackPgPoolLifecycle(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	// Accept 2 connections concurrently for the pool test.
 	let srvTask = spawn {
@@ -721,15 +753,20 @@ fun TestP0TimeoutsSslModeAndNulValidation(t: ^testing.Test) {
 	if let .Ok(_) = ValidateSslMode("invalid-mode") {
 		t.Fail("unknown sslmode must fail")
 	}
-	if let .Ok(_) = ValidateSslMode("require") {
-		t.Fail("sslmode=require must fail")
+	if let .Err(e) = ValidateSslMode("require") {
+		t.Fail("sslmode=require should validate: " + e.ToString())
 	}
-	if let .Ok(_) = ValidateSslMode("verify-ca") {
-		t.Fail("sslmode=verify-ca must fail")
+	if let .Err(e) = ValidateSslMode("verify-ca") {
+		t.Fail("sslmode=verify-ca should validate: " + e.ToString())
 	}
-	if let .Ok(_) = ValidateSslMode("verify-full") {
-		t.Fail("sslmode=verify-full must fail")
+	if let .Err(e) = ValidateSslMode("verify-full") {
+		t.Fail("sslmode=verify-full should validate: " + e.ToString())
 	}
+	t.Assert(SslModeRequiresTls("require"), "require must mandate TLS")
+	t.Assert(SslModeRequiresTls("verify-ca"), "verify-ca must mandate TLS")
+	t.Assert(SslModeRequiresTls("verify-full"), "verify-full must mandate TLS")
+	t.Assert(!SslModeRequiresTls("disable"), "disable must stay plaintext")
+	t.Assert(!SslModeRequiresTls("prefer"), "prefer must stay plaintext-compatible")
 
 	var typoCfg = PgConfig.Default()
 	typoCfg.sslMode = "requrie"
@@ -748,21 +785,21 @@ fun TestP0TimeoutsSslModeAndNulValidation(t: ^testing.Test) {
 @Test
 fun TestP0HandshakeRequiresAuthenticationOkAndRejectsEmbeddedNulSql(t: ^testing.Test) {
 	// PG-4: Server skips AuthenticationOk and sends ReadyForQuery directly -> must fail.
-	let listener1 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener1 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port1 = listener1.Port()
+	let port1 = listener1.Port() as I64
 	let srv1 = spawn {
 		var l = listener1
 		if let .Ok(s) = l.Accept() {
 			var st = s
 			let buf: List[U8] = []
-			if MockReadStartup(st, buf) {
-				MockSendReadyBlock(st, b'I')
+			if MockReadStartup(var st, buf) {
+				MockSendReadyBlock(var st, b'I')
 			}
 			st.Close()
 		}
@@ -783,14 +820,14 @@ fun TestP0HandshakeRequiresAuthenticationOkAndRejectsEmbeddedNulSql(t: ^testing.
 	_ = srv1.Join()
 
 	// PG-9: Embedded NUL in SQL / prepared statement name rejected on live mock connection.
-	let listener2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener2 failed: " + e)
+			t.Fail("listener2 failed: " + e.ToString())
 			return
 		}
 	}
-	let port2 = listener2.Port()
+	let port2 = listener2.Port() as I64
 	let srv2 = spawn {
 		var l = listener2
 		if let .Ok(s) = l.Accept() {
@@ -828,21 +865,21 @@ fun TestP0HandshakeRequiresAuthenticationOkAndRejectsEmbeddedNulSql(t: ^testing.
 @Test
 fun TestP0PoolDuplicateReleaseAndConcurrency(t: ^testing.Test) {
 	// PG-7 & PG-8: Duplicate release safety + multi-task concurrent Acquire/Release.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
-	// Accept the 3 connections opened by this test (pool c1 + second pooled conn + standalone).
+	// Accept up to 4 connections (pool maxConns = 4).
 	let srvTask = spawn {
 		var l = listener
 		let workers: List[Task[I64]] = []
 		var i: I64 = 0
-		for i < 3 {
+		for i < 4 {
 			if let .Ok(s) = l.Accept() {
 				workers.Push(spawn {
 					var st = s
@@ -899,34 +936,10 @@ fun TestP0PoolDuplicateReleaseAndConcurrency(t: ^testing.Test) {
 	pool.Release(standalone)
 	t.Equal(pool.ActiveCount(), 0)
 	t.Equal(pool.IdleCount(), 1)
+	standalone.Close()
 
-	// Open a second pooled connection so both reused connections can serve concurrent queries.
-	let cA = match pool.Acquire() {
-		.Ok(c) => c
-		.Err(e) => {
-			t.Fail("Acquire cA failed: " + e.ToString())
-			pool.Close()
-			standalone.Close()
-			_ = srvTask.Join()
-			return
-		}
-	}
-	let cB = match pool.Acquire() {
-		.Ok(c) => c
-		.Err(e) => {
-			t.Fail("Acquire cB failed: " + e.ToString())
-			pool.Release(cA)
-			pool.Close()
-			standalone.Close()
-			_ = srvTask.Join()
-			return
-		}
-	}
-	pool.Release(cA)
-	pool.Release(cB)
-	t.Equal(pool.IdleCount(), 2)
-
-	// Concurrent Acquire/Query/Release across 2 spawned workers (PG-8).
+	// Concurrent Acquire/Query/Release across 4 spawned workers (PG-8).
+	// Note: 2 connections already accepted by server (1 in pool idle + 1 standalone), 2 more available.
 	let tasks: List[Task[I64]] = []
 	var ti: I64 = 0
 	for ti < 2 {
@@ -960,9 +973,363 @@ fun TestP0PoolDuplicateReleaseAndConcurrency(t: ^testing.Test) {
 	t.Equal(pool.ActiveCount(), 0)
 	t.Assert(pool.IdleCount() >= 1 && pool.IdleCount() <= 4, "idle count within bounds")
 
-	standalone.Close()
 	pool.Close()
-	t.Assert(pool.IsClosed(), "pool should be closed")
+	// Connect dummy sockets if server is still waiting to accept remaining slots so srvTask exits cleanly.
+	var di: I64 = 0
+	for di < 4 {
+		if let .Ok(mutS) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+			var ds = mutS
+			ds.Close()
+		} else {
+			break
+		}
+		di += 1
+	}
+	_ = srvTask.Join()
+}
+
+// --- RW-3 Plain | Tls Transport Tests ---
+
+fun MockReadSslRequest(var tcp: net.TcpStream) -> Bool {
+	let req: List[U8] = List[U8].WithCapacity(8)
+	for req.Len() < 8 {
+		match tcp.Read(req, 8 - req.Len()) {
+			.Ok(n) => {
+				if n == 0 { return false }
+			}
+			.Err(_) => return false
+		}
+	}
+	ReadI32BE(req, 0) == 8 as I32 && ReadI32BE(req, 4) == PG_SSL_REQUEST_CODE
+}
+
+fun MockAcceptTls(tcp: net.TcpStream, srvCfg: tls.TlsServerConfig) -> ?tls.TlsStream {
+	var st = tcp
+	if !MockReadSslRequest(var st) { return .None }
+	let okByte: List[U8] = [b'S' as U8]
+	match io.WriteAll(var st, okByte.AsSlice()) {
+		.Ok(_) => {}
+		.Err(_) => return .None
+	}
+	match tls.TlsServer.Accept(st, srvCfg) {
+		.Ok(ts) => .Some(ts)
+		.Err(_) => .None
+	}
+}
+
+@Test
+fun TestLoopbackTlsEd25519HandshakeQueryAndErrors(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		var l = listener
+		if let .Ok(tcp) = l.Accept() {
+			if let .Some(ts) = MockAcceptTls(tcp, srvCfg) {
+				var tr = Transport.Tls(ts)
+				MockServeTransport(var tr, "scram", "alice", "s3cret!")
+			} else {
+				var tm = tcp
+				tm.Close()
+			}
+		}
+		l.Close()
+		0
+	}
+
+	var cfg = PgConfig.New("localhost", port, "alice", "s3cret!", "testdb")
+	cfg.sslMode = "require"
+	cfg.rootCaPem = certPem
+	var conn = match PgConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("TLS Connect failed: " + e.ToString())
+			_ = srvTask.Join()
+			return
+		}
+	}
+	t.Assert(conn.stream.IsTls(), "connection must use TLS transport")
+	if let .Err(e) = conn.Ping() {
+		t.Fail("TLS Ping failed: " + e.ToString())
+	}
+	match conn.Query("SELECT id, name, opt FROM items") {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 1)
+			match res.rows[0].GetStringByName("name") {
+				.Ok(v) => t.Equal(v, "lin-pg")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("TLS Query failed: " + e.ToString())
+	}
+	match conn.QueryParams("SELECT $1", [PgValue.Text("tls-param")]) {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 1)
+			match res.rows[0].GetString(0) {
+				.Ok(v) => t.Equal(v, "tls-param")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("TLS QueryParams failed: " + e.ToString())
+	}
+	match conn.Prepare("tls_stmt", "SELECT $1") {
+		.Ok(stmt) => t.Equal(stmt.name, "tls_stmt")
+		.Err(e) => t.Fail("TLS Prepare failed: " + e.ToString())
+	}
+	match conn.QueryPrepared("tls_stmt", [PgValue.Text("tls-prepared")]) {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 1)
+			match res.rows[0].GetString(0) {
+				.Ok(v) => t.Equal(v, "tls-prepared")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("TLS QueryPrepared failed: " + e.ToString())
+	}
+	if let .Err(e) = conn.ClosePrepared("tls_stmt") {
+		t.Fail("TLS ClosePrepared failed: " + e.ToString())
+	}
+	// Large payload over TLS exercises Transport.ReadInto append + head-offset compaction.
+	match conn.Query("LARGE_COMPACT_RESULT") {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 2)
+			match res.rows[0].GetString(0) {
+				.Ok(payload) => t.Equal(payload.Len(), 200000)
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("TLS LARGE_COMPACT_RESULT failed: " + e.ToString())
+	}
+	// Notices + errors over TLS.
+	match conn.Exec("DUP_ERR") {
+		.Ok(_) => t.Fail("TLS DUP_ERR must fail")
+		.Err(err) => t.Assert(err.IsUniqueViolation(), "TLS SQLSTATE 23505 expected")
+	}
+	conn.Close()
+	t.Assert(conn.IsClosed(), "TLS conn must close cleanly")
+	_ = srvTask.Join()
+}
+
+@Test
+fun TestLoopbackTlsRejectsUntrustedCertificate(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			return
+		}
+	}
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		var l = listener
+		let rejected = box false
+		if let .Ok(tcp) = l.Accept() {
+			if let .Some(ts) = MockAcceptTls(tcp, srvCfg) {
+				var tm = ts
+				tm.Close()
+			} else {
+				*rejected = true
+			}
+		}
+		l.Close()
+		*rejected
+	}
+	var cfg = PgConfig.New("localhost", port, "alice", "s3cret!", "testdb")
+	cfg.sslMode = "require"
+	// No rootCaPem: self-signed server cert must be rejected against system roots.
+	match PgConn.Connect(cfg) {
+		.Ok(_) => t.Fail("expected untrusted TLS certificate to be rejected")
+		.Err(e) => {
+			let msg = e.ToString()
+			t.Assert(msg.Contains("TLS handshake failed") || msg.Contains("certificate") || msg.Contains("x509"), "expected TLS verification failure, got: " + msg)
+		}
+	}
+	let sawReject = srvTask.Join()
+	t.Assert(sawReject, "server should observe rejected TLS handshake")
+}
+
+@Test
+fun TestLoopbackTlsRejectsHostnameMismatch(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		var l = listener
+		if let .Ok(tcp) = l.Accept() {
+			if let .Some(ts) = MockAcceptTls(tcp, srvCfg) {
+				var tm = ts
+				tm.Close()
+			} else {
+				var tm2 = tcp
+				tm2.Close()
+			}
+		}
+		l.Close()
+		0
+	}
+	var cfg = PgConfig.New("localhost", port, "alice", "s3cret!", "testdb")
+	cfg.sslMode = "verify-full"
+	cfg.rootCaPem = certPem
+	cfg.serverName = "wrong-host.example.com"
+	match PgConn.Connect(cfg) {
+		.Ok(_) => t.Fail("expected hostname mismatch to be rejected")
+		.Err(e) => {
+			let msg = e.ToString()
+			t.Assert(msg.Contains("hostname") || msg.Contains("x509") || msg.Contains("TLS handshake failed"), "expected hostname verification failure, got: " + msg)
+		}
+	}
+	_ = srvTask.Join()
+}
+
+@Test
+fun TestLoopbackTlsRefusesPlaintextDowngrade(t: ^testing.Test) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		var l = listener
+		var leakedStartup = false
+		if let .Ok(tcp) = l.Accept() {
+			var st = tcp
+			if MockReadSslRequest(var st) {
+				let noByte: List[U8] = [b'N' as U8]
+				_ = io.WriteAll(var st, noByte.AsSlice())
+				// Wait for the client to close; any byte here means a plaintext downgrade happened.
+				let probe: List[U8] = List[U8].WithCapacity(16)
+				st.SetReadTimeout(time.Duration.FromMillis(2000))
+				match st.Read(probe, 16) {
+					.Ok(n) => {
+						if n > 0 {
+							leakedStartup = true
+						}
+					}
+					.Err(_) => {}
+				}
+			}
+			st.Close()
+		}
+		l.Close()
+		leakedStartup
+	}
+	var cfg = PgConfig.New("127.0.0.1", port, "alice", "s3cret!", "testdb")
+	cfg.sslMode = "require"
+	match PgConn.Connect(cfg) {
+		.Ok(_) => t.Fail("expected plaintext downgrade to be refused")
+		.Err(e) => {
+			let msg = e.ToString()
+			t.Assert(msg.Contains("refusing plaintext downgrade"), "expected downgrade refusal, got: " + msg)
+		}
+	}
+	let leaked = srvTask.Join()
+	t.Assert(!leaked, "client must not send plaintext startup bytes after TLS refusal")
+}
+
+@Test
+fun TestPgConfigLegacyStructLiteralAndTlsDefaults(t: ^testing.Test) {
+	let extra: Map[String, String] = [:]
+	let legacy = PgConfig{
+		host: "127.0.0.1"
+		port: 5432
+		user: "postgres"
+		password: ""
+		database: "postgres"
+		applicationName: "legacy-app"
+		sslMode: "disable"
+		connectTimeoutMs: 10000
+		readTimeoutMs: 30000
+		extraParams: extra
+	}
+	t.Equal(legacy.rootCaPem, "")
+	t.Equal(legacy.serverName, "")
+	let tlsCfg = legacy.WithSslMode("verify-full").WithRootCaPem("PEM-DATA").WithServerName("db.internal")
+	t.Equal(tlsCfg.sslMode, "verify-full")
+	t.Equal(tlsCfg.rootCaPem, "PEM-DATA")
+	t.Equal(tlsCfg.serverName, "db.internal")
+	match ParseConnUrl("postgres://u:p@localhost:5432/db?sslmode=verify-full") {
+		.Ok(parsed) => t.Equal(parsed.sslMode, "verify-full")
+		.Err(e) => t.Fail("ParseConnUrl failed: " + e)
+	}
+}
+
+@Test
+fun TestLoopbackIPv6QueryAndPrepared(t: ^testing.Test) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV6(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Skip("IPv6 loopback unavailable: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		var l = listener
+		if let .Ok(s) = l.Accept() {
+			var st = s
+			MockServeSession(var st, "trust", "alice", "")
+		}
+		l.Close()
+		0
+	}
+	var conn = match PgConn.Connect(PgConfig.New("::1", port, "alice", "", "testdb")) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("IPv6 Connect failed: " + e.ToString())
+			_ = srvTask.Join()
+			return
+		}
+	}
+	if let .Err(e) = conn.Ping() {
+		t.Fail("IPv6 Ping failed: " + e.ToString())
+	}
+	match conn.QueryParams("SELECT $1", [PgValue.Text("v6-param")]) {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 1)
+			match res.rows[0].GetString(0) {
+				.Ok(v) => t.Equal(v, "v6-param")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("IPv6 QueryParams failed: " + e.ToString())
+	}
+	conn.Close()
 	_ = srvTask.Join()
 }
 

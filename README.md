@@ -4,7 +4,8 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
 
 ## Features
 
-- **100% Pure Lin (`[pure]`) & Zero Third-Party Dependencies**: Pure Lin, depending only on the pure-Lin `lin-community/hmac` 0.1.2 package for SHA-256/HMAC-SHA-256 and byte/hex helpers; built on Lin's standard library (`std.encoding`, `std.strings`, `std.rand`, `std.net`). No C/libpq FFI required. MD5, PBKDF2-HMAC-SHA-256, and the SCRAM-SHA-256 state machine stay local over the shared primitives.
+- **100% Pure Lin (`[pure]`) & Pure-Lin Dependencies Only**: Pure Lin, depending only on the pure-Lin `lin-community/hmac` (`^0.1.4`) and `lin-community/tls` (`>=0.1.9`) packages; built on Lin's standard library (`std.encoding`, `std.strings`, `std.rand`, `std.net` v2, `std.io`). No C/libpq/OpenSSL FFI required. MD5, PBKDF2-HMAC-SHA-256, and the SCRAM-SHA-256 state machine stay local over the shared primitives.
+- **TLS 1.3 (`Plain | Tls` transport)**: `sslmode=require|verify-ca|verify-full` performs PostgreSQL `SSLRequest` negotiation followed by a real TLS 1.3 handshake (X25519MLKEM768/X25519, AES-GCM/ChaCha20-Poly1305). Server certificates and hostnames are verified by default against the system trust store or a custom `rootCaPem`; `serverName` overrides SNI/hostname verification. Bad certificates, hostname mismatches, and plaintext downgrade attempts are always rejected. `sslmode=disable|allow|prefer` use plaintext TCP with zero-copy `std.net` v2 reads/writes.
 - **Full PostgreSQL v3.0 Wire Protocol Codec** (target-independent):
   - Frontend messages: `StartupMessage`, `CancelRequest`, `SSLRequest`, `PasswordMessage`, `SASLInitialResponse`, `SASLResponse`, `Query`, `Parse`, `Bind`, `Describe`, `Execute`, `Sync`, `Flush`, `Close`, `Terminate`.
   - Incremental backend message decoder: `Authentication*`, `ParameterStatus`, `BackendKeyData`, `ReadyForQuery`, `RowDescription`, `DataRow`, `CommandComplete`, `EmptyQueryResponse`, `ErrorResponse` / `NoticeResponse` (structured `Severity`, `Code` SQLSTATE, `Message`, `Detail`, `Hint`, etc.), `ParseComplete`, `BindComplete`, `CloseComplete`, `NoData`, `ParameterDescription`, `PortalSuspended`, `NotificationResponse`.
@@ -25,7 +26,7 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
 
 ```toml
 [dependencies]
-"lin-community/postgres" = "0.1.4"
+"lin-community/postgres" = "0.1.5"
 ```
 
 ```bash
@@ -130,10 +131,29 @@ LIN_PG_TEST_URL="postgres://postgres:secret@127.0.0.1:15432/postgres" lin test -
 docker stop pg17-test
 ```
 
+### TLS Connections
+
+```lin
+import postgres
+
+fun TlsExample() -> Unit ! postgres.PgError {
+	var cfg = postgres.PgConfig.New("db.example.com", 5432, "postgres", "secret", "mydb")
+	cfg.sslMode = "verify-full" // requires TLS 1.3; verifies certificate chain + hostname
+	cfg.rootCaPem = "-----BEGIN CERTIFICATE-----\n..." // optional custom CA bundle
+	cfg.serverName = "db.example.com" // optional SNI/hostname override (defaults to host)
+	var conn = try postgres.PgConn.Connect(cfg)
+	defer { conn.Close() }
+	_ = try conn.Ping()
+	.Ok(.())
+}
+```
+
+`sslmode=require`, `verify-ca`, and `verify-full` all enforce TLS 1.3 with full certificate-chain and hostname verification. If the server replies `N` to `SSLRequest`, the client fails with a downgrade-refusal error and never sends plaintext startup bytes.
+
 ## Known Limitations
 
-- **Connect timeout**: `std.net.TcpStream.Connect` does not currently accept a connection timeout parameter, so `PgConfig.connectTimeoutMs` is reserved for future stdlib support and TCP connection establishment has no built-in timeout. `PgConfig.readTimeoutMs` governs both socket read and write I/O timeouts once connected.
-- **TLS / `sslmode`**: Plain `std.net.TcpStream` does not perform TLS handshakes. `sslmode=require`, `verify-ca`, and `verify-full` are rejected with an explicit error, and unknown `sslmode` values are rejected. `sslmode=disable`, `allow`, and `prefer` connect over plaintext TCP.
+- **Connect timeout**: `connectTimeoutMs` is passed to `std.net.TcpStream.ConnectWith`; `readTimeoutMs` governs both socket read and write I/O timeouts once connected (including the TLS 1.3 handshake). `TlsClientConfig` defaults to 30 s timeouts when `readTimeoutMs <= 0`.
+- **TLS / `sslmode`**: `sslmode=disable`, `allow`, and `prefer` connect over plaintext TCP. `sslmode=require`, `verify-ca`, and `verify-full` require TLS 1.3 with certificate-chain and hostname verification; unknown `sslmode` values are rejected. TLS verification cannot be disabled through `PgConfig`.
 
 ## License
 

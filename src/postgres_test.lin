@@ -277,12 +277,12 @@ fun TestHmacModuleParityAndHelperSemantics(t: ^testing.Test) {
 	t.Assert(!ConstantTimeEqual(raw, flipped), "differing byte lists must not match")
 	t.Assert(!ConstantTimeEqual(raw, short), "different lengths must not match")
 
-	// SHA-256 NIST vector and direct hmac 0.1.2 parity.
+	// SHA-256 NIST vector and direct hmac 0.1.4 parity.
 	let abc = StringToBytes("abc")
 	t.Equal(BytesToHex(Sha256OfBytes(abc)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 	t.Equal(BytesToHex(Sha256OfBytes(abc)), BytesToHex(hmac.Sha256Bytes(abc)))
 
-	// HMAC-SHA-256 raw-byte/hex wrappers mirror hmac 0.1.2 and RFC 4231.
+	// HMAC-SHA-256 raw-byte/hex wrappers mirror hmac 0.1.4 and RFC 4231.
 	let key = StringToBytes("Jefe")
 	let msg = StringToBytes("what do ya want for nothing?")
 	t.Equal(BytesToHex(HmacSha256Bytes(key, msg)), BytesToHex(hmac.HmacSha256Bytes(key, msg)))
