@@ -1,6 +1,6 @@
 [package]
 name = "postgres"
-version = "0.1.5"
+version = "0.1.6"
 lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin PostgreSQL v3.0 wire protocol client with SCRAM-SHA-256/MD5/cleartext auth, extended parameterized queries, prepared statements, transactions, and connection pooling."
@@ -9,4 +9,4 @@ license = "Apache-2.0"
 
 [dependencies]
 "lin-community/hmac" = "^0.1.4"
-"lin-community/tls" = ">=0.1.9"
+"lin-community/tls" = ">=0.2.0"
