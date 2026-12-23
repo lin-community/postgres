@@ -374,7 +374,7 @@ def ScramClient {
 			.None => return .Err("scram: invalid iteration count in server-first-message")
 		}
 		if iterations < 1 || iterations > MAX_SCRAM_ITERATIONS {
-			return .Err("scram: iteration count out of safe bounds (1.." + I64ToString(MAX_SCRAM_ITERATIONS) + ")")
+			return .Err("scram: iteration count out of safe bounds (1.." + MAX_SCRAM_ITERATIONS.ToString() + ")")
 		}
 		let salt = try Base64DecodeBytes(saltB64)
 

@@ -48,7 +48,7 @@ fun BenchPgRowGetByName(b: ^testing.Bench) {
 	var i: I64 = 0
 	for i < 16 {
 		cols.Push(ColumnInfo{
-			name: "col_" + I64ToString(i)
+			name: "col_" + i.ToString()
 			tableOid: 0 as I32
 			columnAttrNum: (i + 1) as I16
 			typeOid: OID_TEXT
@@ -56,7 +56,7 @@ fun BenchPgRowGetByName(b: ^testing.Bench) {
 			typeModifier: -1 as I32
 			formatCode: FORMAT_TEXT
 		})
-		fields.Push(.Some(StringToBytes("value_" + I64ToString(i))))
+		fields.Push(.Some(StringToBytes("value_" + i.ToString())))
 		i += 1
 	}
 	let row = PgRow.New(cols, fields)

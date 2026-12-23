@@ -945,7 +945,7 @@ def PgValue {
 		match self {
 			.Null => .None
 			.Bool(b) => .Some(StringToBytes(if b { "t" } else { "f" }))
-			.Int(v) => .Some(StringToBytes(I64ToString(v)))
+			.Int(v) => .Some(StringToBytes(v.ToString()))
 			.Float(v) => .Some(StringToBytes(v.ToString()))
 			.Text(s) => .Some(StringToBytes(s))
 			.Bytes(bs) => .Some(CloneBytes(bs))
@@ -1086,11 +1086,11 @@ def PgRow {
 
 	fun RequireField(self, idx: I64) -> List[U8] ! String {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + I64ToString(idx))
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
 		}
 		match self.rawFields[idx] {
 			.Some(bs) => .Ok(bs)
-			.None => .Err("postgres: column " + I64ToString(idx) + " is NULL")
+			.None => .Err("postgres: column " + idx.ToString() + " is NULL")
 		}
 	}
 
@@ -1114,7 +1114,7 @@ def PgRow {
 		let s = try self.GetString(idx)
 		match I64.Parse(s) {
 			.Some(v) => .Ok(v)
-			.None => .Err("postgres: cannot parse column " + I64ToString(idx) + " as I64: " + s)
+			.None => .Err("postgres: cannot parse column " + idx.ToString() + " as I64: " + s)
 		}
 	}
 
@@ -1129,7 +1129,7 @@ def PgRow {
 		if lower == "-infinity" || lower == "-inf" { return .Ok(-1.0 / 0.0) }
 		match F64.Parse(t) {
 			.Some(v) => .Ok(v)
-			.None => .Err("postgres: cannot parse column " + I64ToString(idx) + " as F64: " + s)
+			.None => .Err("postgres: cannot parse column " + idx.ToString() + " as F64: " + s)
 		}
 	}
 
@@ -1148,7 +1148,7 @@ def PgRow {
 		if lower == "f" || lower == "false" || lower == "0" || lower == "no" || lower == "off" {
 			return .Ok(false)
 		}
-		.Err("postgres: cannot parse column " + I64ToString(idx) + " as Bool: " + lower)
+		.Err("postgres: cannot parse column " + idx.ToString() + " as Bool: " + lower)
 	}
 
 	/// Reads column `idx` as raw `List[U8]` bytes (decodes PostgreSQL `\x...` / escape `BYTEA` in text format).
@@ -1173,7 +1173,7 @@ def PgRow {
 
 	pub fun GetValue(self, idx: I64) -> PgValue ! String {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + I64ToString(idx))
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
 		}
 		if self.IsNull(idx) { return .Ok(.Null) }
 		let oid = if idx < self.columns.Len() { self.columns[idx].typeOid } else { OID_TEXT }
@@ -1212,7 +1212,7 @@ def PgRow {
 
 	pub fun GetOptString(self, idx: I64) -> ?String ! String {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + I64ToString(idx))
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
 		}
 		if self.IsNull(idx) { return .Ok(.None) }
 		.Ok(.Some(try self.GetString(idx)))
@@ -1222,7 +1222,7 @@ def PgRow {
 
 	pub fun GetOptI64(self, idx: I64) -> ?I64 ! String {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + I64ToString(idx))
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
 		}
 		if self.IsNull(idx) { return .Ok(.None) }
 		.Ok(.Some(try self.GetI64(idx)))
@@ -1232,7 +1232,7 @@ def PgRow {
 
 	pub fun GetOptF64(self, idx: I64) -> ?F64 ! String {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + I64ToString(idx))
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
 		}
 		if self.IsNull(idx) { return .Ok(.None) }
 		.Ok(.Some(try self.GetF64(idx)))
@@ -1242,7 +1242,7 @@ def PgRow {
 
 	pub fun GetOptBool(self, idx: I64) -> ?Bool ! String {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + I64ToString(idx))
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
 		}
 		if self.IsNull(idx) { return .Ok(.None) }
 		.Ok(.Some(try self.GetBool(idx)))
@@ -1252,7 +1252,7 @@ def PgRow {
 
 	pub fun GetOptBytes(self, idx: I64) -> ?List[U8] ! String {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + I64ToString(idx))
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
 		}
 		if self.IsNull(idx) { return .Ok(.None) }
 		.Ok(.Some(try self.GetBytes(idx)))
@@ -1684,10 +1684,10 @@ pub fun DecodeBackendMessage(buf: List[U8], offset: I64) -> ?struct(BackendMessa
 	let tag = buf[offset]
 	let msgLen = ReadI32BE(buf, offset + 1) as I64
 	if msgLen < 4 {
-		return .Err("postgres: invalid wire message length (< 4): " + I64ToString(msgLen))
+		return .Err("postgres: invalid wire message length (< 4): " + msgLen.ToString())
 	}
 	if msgLen > MAX_BACKEND_MESSAGE_LEN {
-		return .Err("postgres: wire message length exceeds maximum (" + I64ToString(MAX_BACKEND_MESSAGE_LEN) + " bytes): " + I64ToString(msgLen))
+		return .Err("postgres: wire message length exceeds maximum (" + MAX_BACKEND_MESSAGE_LEN.ToString() + " bytes): " + msgLen.ToString())
 	}
 	let totalLen = 1 + msgLen
 	if avail < totalLen { return .Ok(.None) }

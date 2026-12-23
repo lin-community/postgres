@@ -185,7 +185,7 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 		let salt: List[U8] = [0x53 as U8, 0x41 as U8, 0x4c as U8, 0x54 as U8, 0x31 as U8, 0x32 as U8, 0x33 as U8, 0x34 as U8]
 		let saltB64 = Base64EncodeBytes(salt)
 		let iters: I64 = 16
-		let serverFirst = "r=" + serverNonce + ",s=" + saltB64 + ",i=" + I64ToString(iters)
+		let serverFirst = "r=" + serverNonce + ",s=" + saltB64 + ",i=" + iters.ToString()
 		MockSendTr(var stream, MakeAuthSaslContinueFrame(serverFirst))
 
 		let finalMsg = match MockReadFrontendMsgTr(var stream, buf) {
@@ -295,9 +295,9 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 			} else if sql == "PIPELINE_COMPACT_NOTICES" {
 				var ni: I64 = 0
 				for ni < 1024 {
-					PushBytes(out, MakeErrorOrNoticeFrame(b'N', "NOTICE", "00000", "notice-" + I64ToString(ni), "", ""))
+					PushBytes(out, MakeErrorOrNoticeFrame(b'N', "NOTICE", "00000", "notice-" + ni.ToString(), "", ""))
 					if ni % 4 == 0 {
-						PushBytes(out, MakeTestNotificationFrame(4242 as I32, "events", "payload-" + I64ToString(ni)))
+						PushBytes(out, MakeTestNotificationFrame(4242 as I32, "events", "payload-" + ni.ToString()))
 					}
 					ni += 1
 				}

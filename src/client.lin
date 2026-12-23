@@ -125,7 +125,7 @@ fun OpenTlsTransport(tcp: net.TcpStream, config: PgConfig) -> Transport ! PgErro
 		return .Err(PgError.Client("postgres: server does not support TLS (sslmode=" + mode + "); refusing plaintext downgrade"))
 	}
 	if responseByte != b'S' {
-		return .Err(PgError.Client("postgres: unexpected SSLRequest response byte " + I64ToString(responseByte as I64)))
+		return .Err(PgError.Client("postgres: unexpected SSLRequest response byte " + (responseByte as I64).ToString()))
 	}
 	let serverName = if config.serverName != "" { config.serverName } else { config.host }
 	var tlsConfig = tls.TlsClientConfig.Default()
@@ -207,7 +207,7 @@ def PgConn {
 		let connectTimeout = if config.connectTimeoutMs > 0 { time.Duration.FromMillis(config.connectTimeoutMs) } else { time.Duration.Zero() }
 		var tcp = match net.TcpStream.ConnectWith(addr, net.ConnectOptions{ timeout: connectTimeout; noDelay: true; keepAlive: false }) {
 			.Ok(s) => s
-			.Err(e) => return .Err(PgError.Client("postgres: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e.ToString()))
+			.Err(e) => return .Err(PgError.Client("postgres: failed to connect to " + config.host + ":" + config.port.ToString() + ": " + e.ToString()))
 		}
 		let timeouts = ResolveStreamTimeouts(config)
 		if timeouts.0 > 0 {
@@ -374,7 +374,7 @@ def PgConn {
 						}
 						.Unsupported(code) => {
 							conn.ForceClose()
-							return .Err(PgError.Client("postgres: unsupported authentication method code: " + I64ToString(code as I64)))
+							return .Err(PgError.Client("postgres: unsupported authentication method code: " + (code as I64).ToString()))
 						}
 					}
 				}
@@ -865,7 +865,7 @@ def PgPool {
 				}
 			}
 			if (*st).activeIds.Len() >= (*st).maxConns {
-				*errMsg = "postgres: connection pool exhausted (maxConns=" + I64ToString((*st).maxConns) + ")"
+				*errMsg = "postgres: connection pool exhausted (maxConns=" + (*st).maxConns.ToString() + ")"
 				return
 			}
 			let cid = (*st).nextConnId

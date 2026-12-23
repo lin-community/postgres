@@ -600,11 +600,11 @@ fun TestBackendMessageDecoderAndFraming(t: ^testing.Test) {
 		let pair = match DecodeBackendMessage(stream, off) {
 			.Ok(.Some(p)) => p
 			.Ok(.None) => {
-				t.Fail("unexpected incomplete message at offset " + I64ToString(off))
+				t.Fail("unexpected incomplete message at offset " + off.ToString())
 				break
 			}
 			.Err(e) => {
-				t.Fail("decode failed at offset " + I64ToString(off) + ": " + e)
+				t.Fail("decode failed at offset " + off.ToString() + ": " + e)
 				break
 			}
 		}
@@ -854,7 +854,7 @@ fun TestP0FrameLimitScramBoundsOverflowAndNul(t: ^testing.Test) {
 
 	// PG-5: SCRAM iteration count exceeding MAX_SCRAM_ITERATIONS (1,000,000) must fail.
 	var scram = ScramClient.New("secret", "clientnonce1")
-	let tooManyIters = "r=clientnonce1serverpart,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=" + I64ToString(MAX_SCRAM_ITERATIONS + 1)
+	let tooManyIters = "r=clientnonce1serverpart,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=" + (MAX_SCRAM_ITERATIONS + 1).ToString()
 	match scram.ProcessServerFirst(tooManyIters) {
 		.Err(e) => t.Assert(e.Contains("bounds"), "expected iteration bounds error: " + e)
 		.Ok(_) => t.Fail("expected SCRAM iteration count > MAX_SCRAM_ITERATIONS to fail")
