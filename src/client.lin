@@ -150,10 +150,7 @@ fun OpenTlsTransport(tcp: net.TcpStream, config: PgConfig) -> Transport ! PgErro
 }
 
 fun ValidatePgCString(s: String, fieldName: String) -> Unit ! PgError {
-	match ValidateCString(s, fieldName) {
-		.Ok(_) => .Ok(.())
-		.Err(e) => .Err(PgError.Client(e))
-	}
+	ValidateCString(s, fieldName)
 }
 
 fun ValidateStartupConfig(config: PgConfig) -> Unit ! PgError {

@@ -40,8 +40,11 @@ pub fun BytesToHex(bytes: List[U8]) -> String {
 }
 
 /// Decodes a hexadecimal string into raw bytes.
-pub fun HexToBytes(s: String) -> List[U8] ! String {
-	hmac.HexToBytes(s)
+pub fun HexToBytes(s: String) -> List[U8] ! PgError {
+	match hmac.HexToBytes(s) {
+		.Ok(raw) => .Ok(raw)
+		.Err(e) => .Err(PgError.Client(e.ToString()))
+	}
 }
 
 /// Encodes raw bytes using standard Base64 with `=` padding.
@@ -50,10 +53,10 @@ pub fun Base64EncodeBytes(bytes: List[U8]) -> String {
 }
 
 /// Decodes a standard Base64 string into raw bytes.
-pub fun Base64DecodeBytes(s: String) -> List[U8] ! String {
+pub fun Base64DecodeBytes(s: String) -> List[U8] ! PgError {
 	match encoding.Base64Decode(s) {
 		.Ok(raw) => .Ok(raw)
-		.Err(e) => .Err(e.ToString())
+		.Err(e) => .Err(PgError.Client(e.ToString()))
 	}
 }
 
@@ -169,9 +172,9 @@ pub fun Md5Hex(data: String) -> String {
 }
 
 /// Computes the PostgreSQL `AuthenticationMD5Password` response: `"md5" + md5(md5(password + user) + salt)`.
-pub fun ComputeMd5Password(user: String, password: String, salt: List[U8]) -> String ! String {
+pub fun ComputeMd5Password(user: String, password: String, salt: List[U8]) -> String ! PgError {
 	if salt.Len() != 4 {
-		return .Err("postgres: MD5 authentication salt must be exactly 4 bytes")
+		return .Err(PgError.Client("postgres: MD5 authentication salt must be exactly 4 bytes"))
 	}
 	let innerHex = Md5Hex(password + user)
 	let buf = StringToBytes(innerHex)
@@ -201,11 +204,13 @@ pub fun HmacSha256Hex(key: List[U8], msg: List[U8]) -> String {
 }
 
 /// Derives `dkLen` bytes via RFC 2898 PBKDF2-HMAC-SHA-256 (`iterations >= 1`).
-pub fun Pbkdf2HmacSha256(password: List[U8], salt: List[U8], iterations: I64, dkLen: I64) -> List[U8] ! String {
+pub fun Pbkdf2HmacSha256(password: List[U8], salt: List[U8], iterations: I64, dkLen: I64) -> List[U8] ! PgError {
 	if iterations <= 0 {
-		return .Err("postgres: PBKDF2 iteration count must be >= 1")
+		return .Err(PgError.Client("postgres: PBKDF2 iteration count must be >= 1"))
 	}
-	if dkLen < 0 { return .Err("postgres: PBKDF2 dkLen must be >= 0") }
+	if dkLen < 0 {
+		return .Err(PgError.Client("postgres: PBKDF2 dkLen must be >= 0"))
+	}
 	let out: List[U8] = []
 	if dkLen == 0 { return .Ok(out) }
 
@@ -334,7 +339,7 @@ def ScramClient {
 	/// Processes the server's `server-first-message` (`r=...,s=...,i=...`), computes and stores
 	/// the expected server signature, and returns the `client-final-message`.
 
-	pub fun ProcessServerFirst(var self, serverFirst: String) -> String ! String {
+	pub fun ProcessServerFirst(var self, serverFirst: String) -> String ! PgError {
 		let parts = SplitComma(serverFirst)
 		var serverNonce = ""
 		var saltB64 = ""
@@ -364,17 +369,17 @@ def ScramClient {
 		}
 
 		if !hasR || !hasS || !hasI {
-			return .Err("scram: malformed server-first-message (missing r=, s=, or i=)")
+			return .Err(PgError.Client("scram: malformed server-first-message (missing r=, s=, or i=)"))
 		}
 		if !serverNonce.StartsWith(self.clientNonce) || serverNonce.Len() <= self.clientNonce.Len() {
-			return .Err("scram: server nonce does not extend client nonce")
+			return .Err(PgError.Client("scram: server nonce does not extend client nonce"))
 		}
 		let iterations = match ParsePositiveIntStrict(iterStr) {
 			.Some(n) => n
-			.None => return .Err("scram: invalid iteration count in server-first-message")
+			.None => return .Err(PgError.Client("scram: invalid iteration count in server-first-message"))
 		}
 		if iterations < 1 || iterations > MAX_SCRAM_ITERATIONS {
-			return .Err("scram: iteration count out of safe bounds (1.." + MAX_SCRAM_ITERATIONS.ToString() + ")")
+			return .Err(PgError.Client("scram: iteration count out of safe bounds (1.." + MAX_SCRAM_ITERATIONS.ToString() + ")"))
 		}
 		let salt = try Base64DecodeBytes(saltB64)
 
@@ -404,9 +409,9 @@ def ScramClient {
 
 	/// Verifies the server's `server-final-message` (`v=<base64-server-signature>`) in constant time.
 
-	pub fun VerifyServerFinal(self, serverFinal: String) -> Unit ! String {
+	pub fun VerifyServerFinal(self, serverFinal: String) -> Unit ! PgError {
 		if !self.hasExpectedSig {
-			return .Err("scram: ProcessServerFirst must be called before VerifyServerFinal")
+			return .Err(PgError.Client("scram: ProcessServerFirst must be called before VerifyServerFinal"))
 		}
 		let parts = SplitComma(serverFinal)
 		var sigB64 = ""
@@ -418,7 +423,7 @@ def ScramClient {
 				let k = p.ByteAt(0)
 				let v = p.Slice(2, p.Len())
 				if k == b'e' {
-					return .Err("scram: server returned authentication error: " + v)
+					return .Err(PgError.Client("scram: server returned authentication error: " + v))
 				}
 				if k == b'v' {
 					sigB64 = v
@@ -428,11 +433,11 @@ def ScramClient {
 			pi += 1
 		}
 		if !hasV {
-			return .Err("scram: missing server verifier (v=) in server-final-message")
+			return .Err(PgError.Client("scram: missing server verifier (v=) in server-final-message"))
 		}
 		let serverSig = try Base64DecodeBytes(sigB64)
 		if !ConstantTimeEqual(serverSig, self.expectedServerSig) {
-			return .Err("scram: server signature verification failed")
+			return .Err(PgError.Client("scram: server signature verification failed"))
 		}
 		.Ok(.())
 	}

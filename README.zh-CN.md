@@ -5,7 +5,8 @@
 ## 特性
 
 - **零 FFI、全文件 `<= 570L`**（已按语义拆分为 `protocol` / `url_parse` / `pg_errors` / `pg_messages` / `client` / `conn_ops` / `pool`）。
-- **SemVer 安全**：依赖已放宽为 `"lin-community/hmac" = ">=0.1.4"`。
+- **结构化错误 `PgError`**：`0.2.0` 起所有公开可失败 API（协议编解码、URL 解析、加密/SCRAM、`PgRow` 解码、`PgConn`、`PgPool`）统一返回 `! PgError`（实现 `Eq`、`ToString`）。
+- **SemVer 安全**：依赖已更新为 `"lin-community/hmac" = ">=0.2.0"` 与 `"lin-community/tls" = ">=0.3.6"`。
 - **并发安全**：连接池与事务状态通过 `Channel` / `Mutex` 串行化，过 Linux `--race`。
 
 ## 安装与验证

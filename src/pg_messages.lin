@@ -22,14 +22,18 @@ pub enum BackendMessage {
 	Unknown(U8, List[U8])
 }
 
-fun DecodeAuthRange(buf: List[U8], start: I64, end: I64) -> AuthRequest ! String {
+fun DecodeAuthRange(buf: List[U8], start: I64, end: I64) -> AuthRequest ! PgError {
 	let len = end - start
-	if len < 4 { return .Err("postgres: truncated Authentication message") }
+	if len < 4 {
+		return .Err(PgError.Client("postgres: truncated Authentication message"))
+	}
 	let authType = ReadI32BE(buf, start) as I64
 	if authType == 0 { return .Ok(.Ok) }
 	if authType == 3 { return .Ok(.CleartextPassword) }
 	if authType == 5 {
-		if len < 8 { return .Err("postgres: truncated AuthenticationMD5Password salt") }
+		if len < 8 {
+			return .Err(PgError.Client("postgres: truncated AuthenticationMD5Password salt"))
+		}
 		return .Ok(.Md5Password(SliceByteList(buf, start + 4, start + 8)))
 	}
 	if authType == 10 {
@@ -51,11 +55,13 @@ fun DecodeAuthRange(buf: List[U8], start: I64, end: I64) -> AuthRequest ! String
 	.Ok(.Unsupported(authType as I32))
 }
 
-fun DecodeRowDescriptionRange(buf: List[U8], start: I64, end: I64) -> List[ColumnInfo] ! String {
-	if end - start < 2 { return .Err("postgres: truncated RowDescription header") }
+fun DecodeRowDescriptionRange(buf: List[U8], start: I64, end: I64) -> List[ColumnInfo] ! PgError {
+	if end - start < 2 {
+		return .Err(PgError.Client("postgres: truncated RowDescription header"))
+	}
 	let numCols = ReadI16BE(buf, start) as I64
 	if numCols < 0 {
-		return .Err("postgres: negative column count in RowDescription")
+		return .Err(PgError.Client("postgres: negative column count in RowDescription"))
 	}
 	let cols: List[ColumnInfo] = []
 	var pos = start + 2
@@ -65,7 +71,7 @@ fun DecodeRowDescriptionRange(buf: List[U8], start: I64, end: I64) -> List[Colum
 		let colName = pair.0
 		pos = pair.1
 		if pos + 18 > end {
-			return .Err("postgres: truncated column descriptor in RowDescription")
+			return .Err(PgError.Client("postgres: truncated column descriptor in RowDescription"))
 		}
 		let tableOid = ReadI32BE(buf, pos)
 		let attrNum = ReadI16BE(buf, pos + 4)
@@ -88,23 +94,31 @@ fun DecodeRowDescriptionRange(buf: List[U8], start: I64, end: I64) -> List[Colum
 	.Ok(cols)
 }
 
-fun DecodeDataRowRange(buf: List[U8], start: I64, end: I64) -> List[?List[U8]] ! String {
-	if end - start < 2 { return .Err("postgres: truncated DataRow header") }
+fun DecodeDataRowRange(buf: List[U8], start: I64, end: I64) -> List[?List[U8]] ! PgError {
+	if end - start < 2 {
+		return .Err(PgError.Client("postgres: truncated DataRow header"))
+	}
 	let numCols = ReadI16BE(buf, start) as I64
-	if numCols < 0 { return .Err("postgres: negative column count in DataRow") }
+	if numCols < 0 {
+		return .Err(PgError.Client("postgres: negative column count in DataRow"))
+	}
 	let fields: List[?List[U8]] = []
 	var pos = start + 2
 	var i: I64 = 0
 	for i < numCols {
-		if pos + 4 > end { return .Err("postgres: truncated field length in DataRow") }
+		if pos + 4 > end {
+			return .Err(PgError.Client("postgres: truncated field length in DataRow"))
+		}
 		let flen = ReadI32BE(buf, pos) as I64
 		pos += 4
 		if flen == -1 {
 			fields.Push(.None)
 		} else if flen < -1 {
-			return .Err("postgres: invalid negative field length in DataRow")
+			return .Err(PgError.Client("postgres: invalid negative field length in DataRow"))
 		} else {
-			if pos + flen > end { return .Err("postgres: truncated field data in DataRow") }
+			if pos + flen > end {
+				return .Err(PgError.Client("postgres: truncated field data in DataRow"))
+			}
 			fields.Push(.Some(SliceByteList(buf, pos, pos + flen)))
 			pos += flen
 		}
@@ -113,12 +127,14 @@ fun DecodeDataRowRange(buf: List[U8], start: I64, end: I64) -> List[?List[U8]] !
 	.Ok(fields)
 }
 
-fun DecodeParameterDescriptionRange(buf: List[U8], start: I64, end: I64) -> List[I32] ! String {
+fun DecodeParameterDescriptionRange(buf: List[U8], start: I64, end: I64) -> List[I32] ! PgError {
 	let len = end - start
-	if len < 2 { return .Err("postgres: truncated ParameterDescription header") }
+	if len < 2 {
+		return .Err(PgError.Client("postgres: truncated ParameterDescription header"))
+	}
 	let count = ReadI16BE(buf, start) as I64
 	if count < 0 || 2 + count * 4 > len {
-		return .Err("postgres: malformed ParameterDescription payload")
+		return .Err(PgError.Client("postgres: malformed ParameterDescription payload"))
 	}
 	let oids: List[I32] = []
 	var pos = start + 2
@@ -136,17 +152,17 @@ fun DecodeParameterDescriptionRange(buf: List[U8], start: I64, end: I64) -> List
 /// - Returns `.Ok(.None)` when `buf` does not yet hold the complete message.
 /// - Returns `.Ok(.Some(.(message, totalBytesConsumed)))` when a full message is decoded.
 /// - Returns `.Err(...)` on protocol framing or payload errors.
-pub fun DecodeBackendMessage(buf: List[U8], offset: I64) -> ?struct(BackendMessage, I64) ! String {
+pub fun DecodeBackendMessage(buf: List[U8], offset: I64) -> ?struct(BackendMessage, I64) ! PgError {
 	let avail = buf.Len() - offset
 	if avail < 5 { return .Ok(.None) }
 
 	let tag = buf[offset]
 	let msgLen = ReadI32BE(buf, offset + 1) as I64
 	if msgLen < 4 {
-		return .Err("postgres: invalid wire message length (< 4): " + msgLen.ToString())
+		return .Err(PgError.Client("postgres: invalid wire message length (< 4): " + msgLen.ToString()))
 	}
 	if msgLen > MAX_BACKEND_MESSAGE_LEN {
-		return .Err("postgres: wire message length exceeds maximum (" + MAX_BACKEND_MESSAGE_LEN.ToString() + " bytes): " + msgLen.ToString())
+		return .Err(PgError.Client("postgres: wire message length exceeds maximum (" + MAX_BACKEND_MESSAGE_LEN.ToString() + " bytes): " + msgLen.ToString()))
 	}
 	let totalLen = 1 + msgLen
 	if avail < totalLen { return .Ok(.None) }
@@ -165,16 +181,20 @@ pub fun DecodeBackendMessage(buf: List[U8], offset: I64) -> ?struct(BackendMessa
 		return .Ok(.Some(.(BackendMessage.ParameterStatus(p1.0, p2.0), totalLen)))
 	}
 	if tag == b'K' {
-		if pLen < 8 { return .Err("postgres: truncated BackendKeyData message") }
+		if pLen < 8 {
+			return .Err(PgError.Client("postgres: truncated BackendKeyData message"))
+		}
 		let pid = ReadI32BE(buf, pStart)
 		let key = ReadI32BE(buf, pStart + 4)
 		return .Ok(.Some(.(BackendMessage.BackendKeyData(pid, key), totalLen)))
 	}
 	if tag == b'Z' {
-		if pLen < 1 { return .Err("postgres: truncated ReadyForQuery message") }
+		if pLen < 1 {
+			return .Err(PgError.Client("postgres: truncated ReadyForQuery message"))
+		}
 		let st = match TxStatus.FromByte(buf[pStart]) {
 			.Some(s) => s
-			.None => return .Err("postgres: unknown ReadyForQuery status byte")
+			.None => return .Err(PgError.Client("postgres: unknown ReadyForQuery status byte"))
 		}
 		return .Ok(.Some(.(BackendMessage.ReadyForQuery(st), totalLen)))
 	}
@@ -213,7 +233,9 @@ pub fun DecodeBackendMessage(buf: List[U8], offset: I64) -> ?struct(BackendMessa
 		return .Ok(.Some(.(BackendMessage.PortalSuspended, totalLen)))
 	}
 	if tag == b'A' {
-		if pLen < 6 { return .Err("postgres: truncated NotificationResponse message") }
+		if pLen < 6 {
+			return .Err(PgError.Client("postgres: truncated NotificationResponse message"))
+		}
 		let pid = ReadI32BE(buf, pStart)
 		let p1 = try ReadCStringAt(buf, pStart + 4, pEnd)
 		let p2 = try ReadCStringAt(buf, p1.1, pEnd)

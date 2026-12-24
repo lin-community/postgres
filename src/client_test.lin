@@ -453,11 +453,11 @@ fun TestLoopbackAuthModesAndWireProtocol(t: ^testing.Test) {
 				t.Equal(res.commandTag, "SELECT 1")
 				match res.rows[0].GetI64ByName("id") {
 					.Ok(v) => t.Equal(v, 101)
-					.Err(e) => t.Fail(e)
+					.Err(e) => t.Fail(e.ToString())
 				}
 				match res.rows[0].GetStringByName("name") {
 					.Ok(v) => t.Equal(v, "lin-pg")
-					.Err(e) => t.Fail(e)
+					.Err(e) => t.Fail(e.ToString())
 				}
 				t.Assert(res.rows[0].IsNullByName("opt"), "opt must be NULL")
 			}
@@ -470,7 +470,7 @@ fun TestLoopbackAuthModesAndWireProtocol(t: ^testing.Test) {
 				t.Equal(res.rows.Len(), 1)
 				match res.rows[0].GetString(0) {
 					.Ok(v) => t.Equal(v, "param-hello")
-					.Err(e) => t.Fail(e)
+					.Err(e) => t.Fail(e.ToString())
 				}
 			}
 			.Err(e) => t.Fail("QueryParams failed: " + e.ToString())
@@ -490,7 +490,7 @@ fun TestLoopbackAuthModesAndWireProtocol(t: ^testing.Test) {
 				t.Equal(res.rows.Len(), 1)
 				match res.rows[0].GetString(0) {
 					.Ok(v) => t.Equal(v, "prepared-val")
-					.Err(e) => t.Fail(e)
+					.Err(e) => t.Fail(e.ToString())
 				}
 			}
 			.Err(e) => t.Fail("QueryPrepared failed: " + e.ToString())
@@ -580,11 +580,11 @@ fun TestLoopbackLargeResultNotificationPipelineCompaction(t: ^testing.Test) {
 					}
 					t.Assert(!mismatch, "large result row payload corrupted after read-buffer compaction")
 				}
-				.Err(e) => t.Fail("large result row decode failed: " + e)
+				.Err(e) => t.Fail("large result row decode failed: " + e.ToString())
 			}
 			match res.rows[1].GetString(0) {
 				.Ok(v) => t.Equal(v, "tail-row")
-				.Err(e) => t.Fail("tail row decode failed: " + e)
+				.Err(e) => t.Fail("tail row decode failed: " + e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("LARGE_COMPACT_RESULT query failed: " + e.ToString())
@@ -597,11 +597,11 @@ fun TestLoopbackLargeResultNotificationPipelineCompaction(t: ^testing.Test) {
 			t.Equal(res.rows.Len(), 2)
 			match res.rows[0].GetString(0) {
 				.Ok(v) => t.Equal(v, "row-a")
-				.Err(e) => t.Fail("pipeline row-a decode failed: " + e)
+				.Err(e) => t.Fail("pipeline row-a decode failed: " + e.ToString())
 			}
 			match res.rows[1].GetString(0) {
 				.Ok(v) => t.Equal(v, "row-b")
-				.Err(e) => t.Fail("pipeline row-b decode failed: " + e)
+				.Err(e) => t.Fail("pipeline row-b decode failed: " + e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("PIPELINE_COMPACT_NOTICES query failed: " + e.ToString())
@@ -1070,7 +1070,7 @@ fun TestLoopbackTlsEd25519HandshakeQueryAndErrors(t: ^testing.Test) {
 			t.Equal(res.rows.Len(), 1)
 			match res.rows[0].GetStringByName("name") {
 				.Ok(v) => t.Equal(v, "lin-pg")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("TLS Query failed: " + e.ToString())
@@ -1080,7 +1080,7 @@ fun TestLoopbackTlsEd25519HandshakeQueryAndErrors(t: ^testing.Test) {
 			t.Equal(res.rows.Len(), 1)
 			match res.rows[0].GetString(0) {
 				.Ok(v) => t.Equal(v, "tls-param")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("TLS QueryParams failed: " + e.ToString())
@@ -1094,7 +1094,7 @@ fun TestLoopbackTlsEd25519HandshakeQueryAndErrors(t: ^testing.Test) {
 			t.Equal(res.rows.Len(), 1)
 			match res.rows[0].GetString(0) {
 				.Ok(v) => t.Equal(v, "tls-prepared")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("TLS QueryPrepared failed: " + e.ToString())
@@ -1108,7 +1108,7 @@ fun TestLoopbackTlsEd25519HandshakeQueryAndErrors(t: ^testing.Test) {
 			t.Equal(res.rows.Len(), 2)
 			match res.rows[0].GetString(0) {
 				.Ok(payload) => t.Equal(payload.Len(), 200000)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("TLS LARGE_COMPACT_RESULT failed: " + e.ToString())
@@ -1285,7 +1285,7 @@ fun TestPgConfigLegacyStructLiteralAndTlsDefaults(t: ^testing.Test) {
 	t.Equal(tlsCfg.serverName, "db.internal")
 	match ParseConnUrl("postgres://u:p@localhost:5432/db?sslmode=verify-full") {
 		.Ok(parsed) => t.Equal(parsed.sslMode, "verify-full")
-		.Err(e) => t.Fail("ParseConnUrl failed: " + e)
+		.Err(e) => t.Fail("ParseConnUrl failed: " + e.ToString())
 	}
 }
 
@@ -1324,7 +1324,7 @@ fun TestLoopbackIPv6QueryAndPrepared(t: ^testing.Test) {
 			t.Equal(res.rows.Len(), 1)
 			match res.rows[0].GetString(0) {
 				.Ok(v) => t.Equal(v, "v6-param")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("IPv6 QueryParams failed: " + e.ToString())
@@ -1382,7 +1382,7 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 			match res.rows[0].GetI64(0) {
 				.Ok(id) => id
 				.Err(e) => {
-					t.Fail(e)
+					t.Fail(e.ToString())
 					0
 				}
 			}
@@ -1401,27 +1401,27 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 			let row = res.rows[0]
 			match row.GetI64ByName("id") {
 				.Ok(v) => t.Equal(v, insertedId)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetStringByName("code") {
 				.Ok(v) => t.Equal(v, "item-1")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetBoolByName("active") {
 				.Ok(v) => t.Assert(v, "active must be true")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetI64ByName("qty") {
 				.Ok(v) => t.Equal(v, 9001)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetF64ByName("price") {
 				.Ok(v) => t.Assert(v > 19.74 && v < 19.76, "price mismatch")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetBytesByName("payload") {
 				.Ok(bs) => t.Assert(BytesEqual(bs, binData), "BYTEA round-trip mismatch")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetValueByName("meta") {
 				.Ok(.Json(j)) => t.Assert(j.Contains("\"lin\""), "JSONB content mismatch: " + j)
@@ -1466,7 +1466,7 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 		.Ok(res) => {
 			match res.rows[0].GetI64(0) {
 				.Ok(cnt) => t.Equal(cnt, 0)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("count after rollback failed: " + e.ToString())
@@ -1511,7 +1511,7 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 			t.Equal(res.rows.Len(), 1)
 			match res.rows[0].GetI64ByName("qty") {
 				.Ok(v) => t.Equal(v, 9002)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("QueryPrepared 1 failed: " + e.ToString())
@@ -1521,7 +1521,7 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 			t.Equal(res.rows.Len(), 1)
 			match res.rows[0].GetI64ByName("qty") {
 				.Ok(v) => t.Equal(v, 77)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("QueryPrepared 2 failed: " + e.ToString())
@@ -1548,7 +1548,7 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 			t.Equal(res.rows.Len(), 2)
 			match res.rows[1].GetI64ByName("qty") {
 				.Ok(v) => t.Equal(v, 87)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(e) => t.Fail("multi-row SELECT failed: " + e.ToString())
@@ -1564,7 +1564,7 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 	let poolCfg = match ParseConnUrl(url) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1579,7 +1579,7 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 				t.Equal(res.rows.Len(), 1)
 				match res.rows[0].GetI64ByName("scaled") {
 					.Ok(v) => t.Equal(v, qi * 10)
-					.Err(e) => t.Fail(e)
+					.Err(e) => t.Fail(e.ToString())
 				}
 			}
 			.Err(e) => t.Fail("pool.QueryParams failed: " + e.ToString())

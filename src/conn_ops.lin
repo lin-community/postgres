@@ -56,10 +56,7 @@ def PgConn {
 	/// Parses `url` (`postgres://...` or `postgresql://...`) and connects to the PostgreSQL server.
 
 	pub fun ConnectUrl(url: String) -> PgConn ! PgError {
-		let cfg = match ParseConnUrl(url) {
-			.Ok(c) => c
-			.Err(e) => return .Err(PgError.Client(e))
-		}
+		let cfg = try ParseConnUrl(url)
 		PgConn.Connect(cfg)
 	}
 
@@ -137,7 +134,7 @@ def PgConn {
 								.Ok(h) => h
 								.Err(e) => {
 									conn.ForceClose()
-									return .Err(PgError.Client(e))
+									return .Err(e)
 								}
 							}
 							if let .Err(e) = conn.WriteWire(EncodePasswordMessage(hashed)) {
@@ -176,7 +173,7 @@ def PgConn {
 								.Ok(cf) => cf
 								.Err(e) => {
 									conn.ForceClose()
-									return .Err(PgError.Client(e))
+									return .Err(e)
 								}
 							}
 							let wire = EncodeSaslResponse(StringToBytes(clientFinal))
@@ -192,7 +189,7 @@ def PgConn {
 							}
 							if let .Err(e) = scram.VerifyServerFinal(BytesToString(serverFinalBytes)) {
 								conn.ForceClose()
-								return .Err(PgError.Client(e))
+								return .Err(e)
 							}
 							scramVerified = true
 						}
@@ -269,7 +266,7 @@ def PgConn {
 				.Ok(v) => v
 				.Err(e) => {
 					self.ForceClose()
-					return .Err(PgError.Client(e))
+					return .Err(e)
 				}
 			}
 			match decoded {

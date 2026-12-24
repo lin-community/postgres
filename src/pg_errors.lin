@@ -73,43 +73,43 @@ def PgRow {
 		}
 	}
 
-	fun RequireField(self, idx: I64) -> List[U8] ! String {
+	fun RequireField(self, idx: I64) -> List[U8] ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + idx.ToString())
+			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
 		match self.rawFields[idx] {
 			.Some(bs) => .Ok(bs)
-			.None => .Err("postgres: column " + idx.ToString() + " is NULL")
+			.None => .Err(PgError.Client("postgres: column " + idx.ToString() + " is NULL"))
 		}
 	}
 
-	fun ResolveName(self, name: String) -> I64 ! String {
+	fun ResolveName(self, name: String) -> I64 ! PgError {
 		match self.ColumnIndex(name) {
 			.Some(idx) => .Ok(idx)
-			.None => .Err("postgres: column not found: " + name)
+			.None => .Err(PgError.Client("postgres: column not found: " + name))
 		}
 	}
 
 	/// Reads column `idx` as a UTF-8 `String` (errors if `NULL` or out of bounds).
 
-	pub fun GetString(self, idx: I64) -> String ! String {
+	pub fun GetString(self, idx: I64) -> String ! PgError {
 		let bs = try self.RequireField(idx)
 		.Ok(BytesToString(bs))
 	}
 
 	/// Reads column `idx` as a 64-bit signed integer `I64`.
 
-	pub fun GetI64(self, idx: I64) -> I64 ! String {
+	pub fun GetI64(self, idx: I64) -> I64 ! PgError {
 		let s = try self.GetString(idx)
 		match I64.Parse(s) {
 			.Some(v) => .Ok(v)
-			.None => .Err("postgres: cannot parse column " + idx.ToString() + " as I64: " + s)
+			.None => .Err(PgError.Client("postgres: cannot parse column " + idx.ToString() + " as I64: " + s))
 		}
 	}
 
 	/// Reads column `idx` as a 64-bit floating-point number `F64`.
 
-	pub fun GetF64(self, idx: I64) -> F64 ! String {
+	pub fun GetF64(self, idx: I64) -> F64 ! PgError {
 		let s = try self.GetString(idx)
 		let t = s.Trim()
 		let lower = t.ToAsciiLower()
@@ -118,16 +118,18 @@ def PgRow {
 		if lower == "-infinity" || lower == "-inf" { return .Ok(-1.0 / 0.0) }
 		match F64.Parse(t) {
 			.Some(v) => .Ok(v)
-			.None => .Err("postgres: cannot parse column " + idx.ToString() + " as F64: " + s)
+			.None => .Err(PgError.Client("postgres: cannot parse column " + idx.ToString() + " as F64: " + s))
 		}
 	}
 
 	/// Reads column `idx` as a `Bool` (`t`/`f`, `true`/`false`, `1`/`0`, or 1-byte binary).
 
-	pub fun GetBool(self, idx: I64) -> Bool ! String {
+	pub fun GetBool(self, idx: I64) -> Bool ! PgError {
 		let bs = try self.RequireField(idx)
 		if idx < self.columns.Len() && self.columns[idx].formatCode == FORMAT_BINARY {
-			if bs.Len() != 1 { return .Err("postgres: invalid binary BOOL length") }
+			if bs.Len() != 1 {
+				return .Err(PgError.Client("postgres: invalid binary BOOL length"))
+			}
 			return .Ok(bs[0] != 0 as U8)
 		}
 		let lower = BytesToString(bs).Trim().ToAsciiLower()
@@ -137,12 +139,12 @@ def PgRow {
 		if lower == "f" || lower == "false" || lower == "0" || lower == "no" || lower == "off" {
 			return .Ok(false)
 		}
-		.Err("postgres: cannot parse column " + idx.ToString() + " as Bool: " + lower)
+		.Err(PgError.Client("postgres: cannot parse column " + idx.ToString() + " as Bool: " + lower))
 	}
 
 	/// Reads column `idx` as raw `List[U8]` bytes (decodes PostgreSQL `\x...` / escape `BYTEA` in text format).
 
-	pub fun GetBytes(self, idx: I64) -> List[U8] ! String {
+	pub fun GetBytes(self, idx: I64) -> List[U8] ! PgError {
 		let bs = try self.RequireField(idx)
 		if idx < self.columns.Len() && self.columns[idx].formatCode == FORMAT_BINARY {
 			return .Ok(CloneBytes(bs))
@@ -160,9 +162,9 @@ def PgRow {
 
 	/// Automatically decodes column `idx` into a typed `PgValue` based on its PostgreSQL `typeOid`.
 
-	pub fun GetValue(self, idx: I64) -> PgValue ! String {
+	pub fun GetValue(self, idx: I64) -> PgValue ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + idx.ToString())
+			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
 		if self.IsNull(idx) { return .Ok(.Null) }
 		let oid = if idx < self.columns.Len() { self.columns[idx].typeOid } else { OID_TEXT }
@@ -199,9 +201,9 @@ def PgRow {
 
 	/// Reads column `idx` as an optional `String` (`.None` if SQL `NULL`).
 
-	pub fun GetOptString(self, idx: I64) -> ?String ! String {
+	pub fun GetOptString(self, idx: I64) -> ?String ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + idx.ToString())
+			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
 		if self.IsNull(idx) { return .Ok(.None) }
 		.Ok(.Some(try self.GetString(idx)))
@@ -209,9 +211,9 @@ def PgRow {
 
 	/// Reads column `idx` as an optional `I64` (`.None` if SQL `NULL`).
 
-	pub fun GetOptI64(self, idx: I64) -> ?I64 ! String {
+	pub fun GetOptI64(self, idx: I64) -> ?I64 ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + idx.ToString())
+			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
 		if self.IsNull(idx) { return .Ok(.None) }
 		.Ok(.Some(try self.GetI64(idx)))
@@ -219,9 +221,9 @@ def PgRow {
 
 	/// Reads column `idx` as an optional `F64` (`.None` if SQL `NULL`).
 
-	pub fun GetOptF64(self, idx: I64) -> ?F64 ! String {
+	pub fun GetOptF64(self, idx: I64) -> ?F64 ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + idx.ToString())
+			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
 		if self.IsNull(idx) { return .Ok(.None) }
 		.Ok(.Some(try self.GetF64(idx)))
@@ -229,9 +231,9 @@ def PgRow {
 
 	/// Reads column `idx` as an optional `Bool` (`.None` if SQL `NULL`).
 
-	pub fun GetOptBool(self, idx: I64) -> ?Bool ! String {
+	pub fun GetOptBool(self, idx: I64) -> ?Bool ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + idx.ToString())
+			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
 		if self.IsNull(idx) { return .Ok(.None) }
 		.Ok(.Some(try self.GetBool(idx)))
@@ -239,9 +241,9 @@ def PgRow {
 
 	/// Reads column `idx` as an optional `List[U8]` (`.None` if SQL `NULL`).
 
-	pub fun GetOptBytes(self, idx: I64) -> ?List[U8] ! String {
+	pub fun GetOptBytes(self, idx: I64) -> ?List[U8] ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err("postgres: column index out of bounds: " + idx.ToString())
+			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
 		if self.IsNull(idx) { return .Ok(.None) }
 		.Ok(.Some(try self.GetBytes(idx)))
@@ -249,42 +251,42 @@ def PgRow {
 
 	/// Reads the column named `name` as a `String`.
 
-	pub fun GetStringByName(self, name: String) -> String ! String {
+	pub fun GetStringByName(self, name: String) -> String ! PgError {
 		let idx = try self.ResolveName(name)
 		self.GetString(idx)
 	}
 
 	/// Reads the column named `name` as an `I64`.
 
-	pub fun GetI64ByName(self, name: String) -> I64 ! String {
+	pub fun GetI64ByName(self, name: String) -> I64 ! PgError {
 		let idx = try self.ResolveName(name)
 		self.GetI64(idx)
 	}
 
 	/// Reads the column named `name` as an `F64`.
 
-	pub fun GetF64ByName(self, name: String) -> F64 ! String {
+	pub fun GetF64ByName(self, name: String) -> F64 ! PgError {
 		let idx = try self.ResolveName(name)
 		self.GetF64(idx)
 	}
 
 	/// Reads the column named `name` as a `Bool`.
 
-	pub fun GetBoolByName(self, name: String) -> Bool ! String {
+	pub fun GetBoolByName(self, name: String) -> Bool ! PgError {
 		let idx = try self.ResolveName(name)
 		self.GetBool(idx)
 	}
 
 	/// Reads the column named `name` as a `List[U8]`.
 
-	pub fun GetBytesByName(self, name: String) -> List[U8] ! String {
+	pub fun GetBytesByName(self, name: String) -> List[U8] ! PgError {
 		let idx = try self.ResolveName(name)
 		self.GetBytes(idx)
 	}
 
 	/// Reads the column named `name` as a typed `PgValue`.
 
-	pub fun GetValueByName(self, name: String) -> PgValue ! String {
+	pub fun GetValueByName(self, name: String) -> PgValue ! PgError {
 		let idx = try self.ResolveName(name)
 		self.GetValue(idx)
 	}

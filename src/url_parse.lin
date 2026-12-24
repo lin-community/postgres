@@ -4,7 +4,7 @@ import std.strings
 ///
 /// Supported syntax:
 /// `postgres://[user[:password]@][host][:port][/database][?param1=val1&param2=val2]`
-pub fun ParseConnUrl(url: String) -> PgConfig ! String {
+pub fun ParseConnUrl(url: String) -> PgConfig ! PgError {
 	let trimmed = url.Trim()
 	let lower = trimmed.ToAsciiLower()
 	var rest = ""
@@ -13,7 +13,7 @@ pub fun ParseConnUrl(url: String) -> PgConfig ! String {
 	} else if lower.StartsWith("postgresql://") {
 		rest = trimmed.Slice(13, trimmed.Len())
 	} else {
-		return .Err("postgres: URL must start with postgres:// or postgresql://")
+		return .Err(PgError.Client("postgres: URL must start with postgres:// or postgresql://"))
 	}
 
 	var cfg = PgConfig.Default()
@@ -187,7 +187,11 @@ def PgError {
 	}
 }
 
-def PgError: ToString {
+def PgError: Eq, ToString {
+	pub fun Eq(self, other: PgError) -> Bool {
+		self.severity == other.severity && self.severityNonLocalized == other.severityNonLocalized && self.code == other.code && self.message == other.message && self.detail == other.detail && self.hint == other.hint && self.position == other.position && self.where == other.where && self.schema == other.schema && self.table == other.table && self.column == other.column && self.dataType == other.dataType && self.constraint == other.constraint && self.isServerError == other.isServerError
+	}
+
 	pub fun ToString(self) -> String {
 		let sb = StringBuilder.New()
 		sb.Append("postgres")
@@ -216,7 +220,7 @@ def PgError: ToString {
 	}
 }
 
-fun DecodeErrorFieldsRange(buf: List[U8], start: I64, end: I64) -> PgError ! String {
+fun DecodeErrorFieldsRange(buf: List[U8], start: I64, end: I64) -> PgError ! PgError {
 	var err = PgError{
 		severity: ""
 		severityNonLocalized: ""
@@ -288,7 +292,7 @@ fun DecodeErrorFieldsRange(buf: List[U8], start: I64, end: I64) -> PgError ! Str
 }
 
 /// Parses the field list payload of a PostgreSQL `ErrorResponse` (`'E'`) or `NoticeResponse` (`'N'`).
-pub fun DecodeErrorFields(payload: List[U8]) -> PgError ! String {
+pub fun DecodeErrorFields(payload: List[U8]) -> PgError ! PgError {
 	DecodeErrorFieldsRange(payload, 0, payload.Len())
 }
 
@@ -336,10 +340,10 @@ fun EncodePgArrayLiteral(items: List[PgValue]) -> String {
 }
 
 /// Decodes a 1D PostgreSQL text array literal (`{...}`) into `List[PgValue]`.
-pub fun DecodePgTextArray(text: String, elemOid: I32) -> List[PgValue] ! String {
+pub fun DecodePgTextArray(text: String, elemOid: I32) -> List[PgValue] ! PgError {
 	let s = text.Trim()
 	if s.Len() < 2 || s.ByteAt(0) != b'{' || s.ByteAt(s.Len() - 1) != b'}' {
-		return .Err("postgres: malformed array literal: " + text)
+		return .Err(PgError.Client("postgres: malformed array literal: " + text))
 	}
 	let out: List[PgValue] = []
 	if s.Len() == 2 { return .Ok(out) }
@@ -356,7 +360,9 @@ pub fun DecodePgTextArray(text: String, elemOid: I32) -> List[PgValue] ! String 
 			for i < end {
 				let b = s.ByteAt(i)
 				if b == b'\\' {
-					if i + 1 >= end { return .Err("postgres: truncated escape in array element") }
+					if i + 1 >= end {
+						return .Err(PgError.Client("postgres: truncated escape in array element"))
+					}
 					sb.AppendByte(s.ByteAt(i + 1))
 					i += 2
 				} else if b == b'"' {
@@ -369,11 +375,11 @@ pub fun DecodePgTextArray(text: String, elemOid: I32) -> List[PgValue] ! String 
 				}
 			}
 			if !closed {
-				return .Err("postgres: unterminated quoted element in array literal")
+				return .Err(PgError.Client("postgres: unterminated quoted element in array literal"))
 			}
 			if i < end {
 				if s.ByteAt(i) != b',' {
-					return .Err("postgres: expected ',' after quoted array element")
+					return .Err(PgError.Client("postgres: expected ',' after quoted array element"))
 				}
 				i += 1
 			}
@@ -395,7 +401,7 @@ pub fun DecodePgTextArray(text: String, elemOid: I32) -> List[PgValue] ! String 
 		} else if elemOid == OID_INT4 || elemOid == OID_INT8 {
 			match I64.Parse(raw) {
 				.Some(v) => out.Push(.Int(v))
-				.None => return .Err("postgres: invalid integer in array literal: " + raw)
+				.None => return .Err(PgError.Client("postgres: invalid integer in array literal: " + raw))
 			}
 		} else {
 			out.Push(.Text(raw))
@@ -486,7 +492,7 @@ pub struct ColumnInfo {
 }
 
 /// Decodes a PostgreSQL text-format `BYTEA` field (both modern `\x...` hex format and legacy octal escape format).
-pub fun DecodeByteaText(text: String) -> List[U8] ! String {
+pub fun DecodeByteaText(text: String) -> List[U8] ! PgError {
 	if text.Len() >= 2 && text.ByteAt(0) == b'\\' && (text.ByteAt(1) == b'x' || text.ByteAt(1) == b'X') {
 		return HexToBytes(text.Slice(2, text.Len()))
 	}
@@ -509,10 +515,10 @@ pub fun DecodeByteaText(text: String) -> List[U8] ! String {
 					out.Push(val as U8)
 					i += 4
 				} else {
-					return .Err("postgres: invalid octal escape in BYTEA field")
+					return .Err(PgError.Client("postgres: invalid octal escape in BYTEA field"))
 				}
 			} else {
-				return .Err("postgres: truncated escape sequence in BYTEA field")
+				return .Err(PgError.Client("postgres: truncated escape sequence in BYTEA field"))
 			}
 		} else {
 			out.Push(b)

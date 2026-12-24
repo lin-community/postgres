@@ -88,14 +88,14 @@ pub fun HasEmbeddedNul(s: String) -> Bool {
 }
 
 /// Validates that `s` does not contain embedded NUL (`0x00`) bytes, which would truncate PostgreSQL C-strings.
-pub fun ValidateCString(s: String, fieldName: String) -> Unit ! String {
+pub fun ValidateCString(s: String, fieldName: String) -> Unit ! PgError {
 	if HasEmbeddedNul(s) {
-		return .Err("postgres: " + fieldName + " must not contain embedded NUL bytes")
+		return .Err(PgError.Client("postgres: " + fieldName + " must not contain embedded NUL bytes"))
 	}
 	.Ok(.())
 }
 
-fun PushCStringChecked(buf: List[U8], s: String, fieldName: String) -> Unit ! String {
+fun PushCStringChecked(buf: List[U8], s: String, fieldName: String) -> Unit ! PgError {
 	try ValidateCString(s, fieldName)
 	PushCString(buf, s)
 	.Ok(.())
@@ -136,7 +136,7 @@ fun ReadI32BE(buf: List[U8], off: I64) -> I32 {
 	(b0 << 24 | b1 << 16 | b2 << 8 | b3) as I32
 }
 
-fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! String {
+fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! PgError {
 	var i = start
 	for i < end {
 		if buf[i] == 0 as U8 {
@@ -145,7 +145,7 @@ fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! 
 		}
 		i += 1
 	}
-	.Err("postgres: unterminated C-string in wire message")
+	.Err(PgError.Client("postgres: unterminated C-string in wire message"))
 }
 
 /// Returns a fresh copy of `buf[start..end)` using a single bulk copy.
@@ -327,19 +327,19 @@ fun HexDigitValue(b: U8) -> I64 {
 }
 
 /// Decodes RFC 3986 percent-escapes (`%XX`) without converting `+` to space.
-fun PercentDecode(s: String) -> String ! String {
+fun PercentDecode(s: String) -> String ! PgError {
 	let sb = StringBuilder.New()
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
 		if b == b'%' {
 			if i + 2 >= s.Len() {
-				return .Err("postgres: truncated percent-escape in connection URL")
+				return .Err(PgError.Client("postgres: truncated percent-escape in connection URL"))
 			}
 			let hi = HexDigitValue(s.ByteAt(i + 1))
 			let lo = HexDigitValue(s.ByteAt(i + 2))
 			if hi < 0 || lo < 0 {
-				return .Err("postgres: invalid percent-escape in connection URL")
+				return .Err(PgError.Client("postgres: invalid percent-escape in connection URL"))
 			}
 			sb.AppendByte((hi << 4 | lo) as U8)
 			i += 3
@@ -351,18 +351,18 @@ fun PercentDecode(s: String) -> String ! String {
 	.Ok(sb.Build())
 }
 
-fun ParseUrlPort(portStr: String, context: String) -> I64 ! String {
+fun ParseUrlPort(portStr: String, context: String) -> I64 ! PgError {
 	let p = match I64.Parse(portStr) {
 		.Some(v) => v
-		.None => return .Err("postgres: invalid " + context + ": " + portStr)
+		.None => return .Err(PgError.Client("postgres: invalid " + context + ": " + portStr))
 	}
 	if p <= 0 || p > MAX_TCP_PORT {
-		return .Err("postgres: port out of range (1..65535)")
+		return .Err(PgError.Client("postgres: port out of range (1..65535)"))
 	}
 	.Ok(p)
 }
 
-fun ParseUrlUserInfo(authority: String, var cfg: PgConfig) -> String ! String {
+fun ParseUrlUserInfo(authority: String, var cfg: PgConfig) -> String ! PgError {
 	// Use the LAST '@' in case a raw password contained an unescaped '@'.
 	var lastAt: I64 = -1
 	var ai: I64 = 0
@@ -392,20 +392,20 @@ fun ParseUrlUserInfo(authority: String, var cfg: PgConfig) -> String ! String {
 	.Ok(hostPort)
 }
 
-fun ParseUrlHostPort(hostPort: String, var cfg: PgConfig) -> Unit ! String {
+fun ParseUrlHostPort(hostPort: String, var cfg: PgConfig) -> Unit ! PgError {
 	if hostPort.Len() == 0 { return .Ok(.()) }
 	if hostPort.StartsWith("[") {
 		let closeBracket = match hostPort.IndexOf("]") {
 			.Some(idx) => idx
-			.None => return .Err("postgres: malformed bracketed IPv6 host in URL")
+			.None => return .Err(PgError.Client("postgres: malformed bracketed IPv6 host in URL"))
 		}
 		if closeBracket <= 1 {
-			return .Err("postgres: malformed bracketed IPv6 host in URL")
+			return .Err(PgError.Client("postgres: malformed bracketed IPv6 host in URL"))
 		}
 		cfg.host = hostPort.Slice(1, closeBracket)
 		if closeBracket + 1 < hostPort.Len() {
 			if hostPort.ByteAt(closeBracket + 1) != b':' {
-				return .Err("postgres: invalid suffix after IPv6 host in URL")
+				return .Err(PgError.Client("postgres: invalid suffix after IPv6 host in URL"))
 			}
 			let portStr = hostPort.Slice(closeBracket + 2, hostPort.Len())
 			cfg.port = try ParseUrlPort(portStr, "port in URL")
@@ -430,7 +430,7 @@ fun ParseUrlHostPort(hostPort: String, var cfg: PgConfig) -> Unit ! String {
 	.Ok(.())
 }
 
-fun ParseUrlQueryParams(queryPart: String, var cfg: PgConfig) -> Unit ! String {
+fun ParseUrlQueryParams(queryPart: String, var cfg: PgConfig) -> Unit ! PgError {
 	if queryPart == "" { return .Ok(.()) }
 	let pairs = queryPart.Split("&")
 	var pi: I64 = 0
@@ -457,7 +457,7 @@ fun ParseUrlQueryParams(queryPart: String, var cfg: PgConfig) -> Unit ! String {
 							cfg.connectTimeoutMs = secs * 1000
 						}
 					}
-					.None => return .Err("postgres: invalid connect_timeout value: " + v)
+					.None => return .Err(PgError.Client("postgres: invalid connect_timeout value: " + v))
 				}
 			} else if lk == "user" {
 				if v != "" {

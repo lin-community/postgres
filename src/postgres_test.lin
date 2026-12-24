@@ -173,7 +173,7 @@ fun TestMd5Rfc1321AndPgPassword(t: ^testing.Test) {
 	let pwHash = match ComputeMd5Password("postgres", "secret", salt) {
 		.Ok(h) => h
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -212,7 +212,7 @@ fun TestHmacAndPbkdf2Sha256Vectors(t: ^testing.Test) {
 	let dk1 = match Pbkdf2HmacSha256(StringToBytes("password"), StringToBytes("salt"), 1, 32) {
 		.Ok(b) => BytesToHex(b)
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -221,7 +221,7 @@ fun TestHmacAndPbkdf2Sha256Vectors(t: ^testing.Test) {
 	let dk2 = match Pbkdf2HmacSha256(StringToBytes("password"), StringToBytes("salt"), 2, 32) {
 		.Ok(b) => BytesToHex(b)
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -231,7 +231,7 @@ fun TestHmacAndPbkdf2Sha256Vectors(t: ^testing.Test) {
 	let dk4096 = match Pbkdf2HmacSha256(StringToBytes("password"), StringToBytes("salt"), 4096, 32) {
 		.Ok(b) => BytesToHex(b)
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -253,7 +253,7 @@ fun TestHmacModuleParityAndHelperSemantics(t: ^testing.Test) {
 	let decoded = match HexToBytes("0009ff7F") {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			raw
 		}
 	}
@@ -263,7 +263,7 @@ fun TestHmacModuleParityAndHelperSemantics(t: ^testing.Test) {
 		t.Fail("expected odd-length hex to fail")
 	}
 	if let .Err(e) = HexToBytes("zz") {
-		t.Equal(e, "hex: invalid hex digit")
+		t.Equal(e.message, "invalid_hex: hex: invalid hex digit")
 	} else {
 		t.Fail("expected invalid hex digit error")
 	}
@@ -295,7 +295,7 @@ fun TestHmacModuleParityAndHelperSemantics(t: ^testing.Test) {
 	let dk40 = match Pbkdf2HmacSha256(StringToBytes("password"), StringToBytes("salt"), 2, 40) {
 		.Ok(b) => BytesToHex(b)
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -303,18 +303,18 @@ fun TestHmacModuleParityAndHelperSemantics(t: ^testing.Test) {
 	let dk0 = match Pbkdf2HmacSha256(StringToBytes("password"), StringToBytes("salt"), 1, 0) {
 		.Ok(b) => b.Len()
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			-1
 		}
 	}
 	t.Equal(dk0, 0)
 	if let .Err(e) = Pbkdf2HmacSha256(StringToBytes("password"), StringToBytes("salt"), 0, 32) {
-		t.Equal(e, "postgres: PBKDF2 iteration count must be >= 1")
+		t.Equal(e.message, "postgres: PBKDF2 iteration count must be >= 1")
 	} else {
 		t.Fail("expected PBKDF2 iterations <= 0 to fail")
 	}
 	if let .Err(e) = Pbkdf2HmacSha256(StringToBytes("password"), StringToBytes("salt"), 1, -1) {
-		t.Equal(e, "postgres: PBKDF2 dkLen must be >= 0")
+		t.Equal(e.message, "postgres: PBKDF2 dkLen must be >= 0")
 	} else {
 		t.Fail("expected PBKDF2 negative dkLen to fail")
 	}
@@ -330,7 +330,7 @@ fun TestScramSha256Rfc7677Vector(t: ^testing.Test) {
 	let clientFinal = match client.ProcessServerFirst(serverFirst) {
 		.Ok(msg) => msg
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -338,7 +338,7 @@ fun TestScramSha256Rfc7677Vector(t: ^testing.Test) {
 
 	let serverFinal = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
 	if let .Err(e) = client.VerifyServerFinal(serverFinal) {
-		t.Fail("RFC 7677 server signature verification failed: " + e)
+		t.Fail("RFC 7677 server signature verification failed: " + e.ToString())
 	}
 
 	// Tampered server signature must be rejected.
@@ -369,7 +369,7 @@ fun TestParseConnUrl(t: ^testing.Test) {
 	let c1 = match ParseConnUrl("postgres://alice:s3cr%40t%2B1@db.example.com:5433/mydb?application_name=myapp&connect_timeout=5&sslmode=disable&search_path=public") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			PgConfig.Default()
 		}
 	}
@@ -386,7 +386,7 @@ fun TestParseConnUrl(t: ^testing.Test) {
 	let c2 = match ParseConnUrl("postgresql://bob@localhost/testdb") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			PgConfig.Default()
 		}
 	}
@@ -400,7 +400,7 @@ fun TestParseConnUrl(t: ^testing.Test) {
 	let c3 = match ParseConnUrl("postgres://user:p@ss+word@127.0.0.1:15432/app") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			PgConfig.Default()
 		}
 	}
@@ -414,7 +414,7 @@ fun TestParseConnUrl(t: ^testing.Test) {
 	let c4 = match ParseConnUrl("postgres://[::1]:5439/ipv6db") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			PgConfig.Default()
 		}
 	}
@@ -604,7 +604,7 @@ fun TestBackendMessageDecoderAndFraming(t: ^testing.Test) {
 				break
 			}
 			.Err(e) => {
-				t.Fail("decode failed at offset " + off.ToString() + ": " + e)
+				t.Fail("decode failed at offset " + off.ToString() + ": " + e.ToString())
 				break
 			}
 		}
@@ -785,23 +785,23 @@ fun TestPgValueAndPgRowConversions(t: ^testing.Test) {
 
 	match row.GetBool(0) {
 		.Ok(v) => t.Assert(v, "expected true")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match row.GetI64ByName("count") {
 		.Ok(v) => t.Equal(v, 123456789)
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match row.GetF64ByName("score") {
 		.Ok(v) => t.Assert(v > 3.24 && v < 3.26, "expected 3.25")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match row.GetStringByName("title") {
 		.Ok(v) => t.Equal(v, "hello lin")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match row.GetBytesByName("blob") {
 		.Ok(bs) => t.Assert(BytesEqual(bs, rawBin), "BYTEA hex decode mismatch")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match row.GetValueByName("meta") {
 		.Ok(.Json(j)) => t.Equal(j, "{\"ok\":true}")
@@ -830,7 +830,7 @@ fun TestPgValueAndPgRowConversions(t: ^testing.Test) {
 			t.Equal(bs[4], 0xff as U8)
 			t.Equal(bs[5], b'z')
 		}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 }
 
@@ -841,14 +841,14 @@ fun TestP0FrameLimitScramBoundsOverflowAndNul(t: ^testing.Test) {
 	let hugeFrame: List[U8] = [b'D']
 	PushI32BE(hugeFrame, (MAX_BACKEND_MESSAGE_LEN + 1) as I32)
 	match DecodeBackendMessage(hugeFrame, 0) {
-		.Err(e) => t.Assert(e.Contains("exceeds maximum"), "expected max length error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("exceeds maximum"), "expected max length error: " + e.ToString())
 		_ => t.Fail("expected oversized backend frame to return error")
 	}
 
 	let twoGbFrame: List[U8] = [b'D']
 	PushI32BE(twoGbFrame, 0x7FFFFFFF as I32)
 	match DecodeBackendMessage(twoGbFrame, 0) {
-		.Err(e) => t.Assert(e.Contains("exceeds maximum"), "expected max length error for 2GB frame: " + e)
+		.Err(e) => t.Assert(e.message.Contains("exceeds maximum"), "expected max length error for 2GB frame: " + e.ToString())
 		_ => t.Fail("expected 2GB backend frame to return error")
 	}
 
@@ -856,7 +856,7 @@ fun TestP0FrameLimitScramBoundsOverflowAndNul(t: ^testing.Test) {
 	var scram = ScramClient.New("secret", "clientnonce1")
 	let tooManyIters = "r=clientnonce1serverpart,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=" + (MAX_SCRAM_ITERATIONS + 1).ToString()
 	match scram.ProcessServerFirst(tooManyIters) {
-		.Err(e) => t.Assert(e.Contains("bounds"), "expected iteration bounds error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("bounds"), "expected iteration bounds error: " + e.ToString())
 		.Ok(_) => t.Fail("expected SCRAM iteration count > MAX_SCRAM_ITERATIONS to fail")
 	}
 
@@ -874,7 +874,7 @@ fun TestP0FrameLimitScramBoundsOverflowAndNul(t: ^testing.Test) {
 		t.Fail("expected ValidateCString to reject embedded NUL")
 	}
 	if let .Err(e) = ValidateCString("SELECT 1", "sql") {
-		t.Fail("valid C-string rejected: " + e)
+		t.Fail("valid C-string rejected: " + e.ToString())
 	}
 	if let .Ok(_) = ParseConnUrl("postgres://alice%00admin:pw@localhost/db") {
 		t.Fail("expected ParseConnUrl to reject %00 in username")
