@@ -1,0 +1,204 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+High-level networked PostgreSQL v3.0 client (`PgConn`) and connection pool (`PgPool`)
+- `pub struct PreparedStatement { pub name: String pub sql: String pub paramOids: List[I32] pub columns: List[ColumnInfo] }`
+- `pub struct PgConn { pub processId: I32 pub secretKey: I32 pub txStatus: TxStatus pub serverParams: Map[String,String] pub notices: List[PgError] pub config: PgConfig /* private fields */ }`
+- `pub fun PgConn.Connect(config: PgConfig) -> Result[PgConn,PgError]` — A live PostgreSQL v3.0 client connection over `Plain | Tls` transport.
+- `pub fun PgConn.ConnectUrl(url: String) -> Result[PgConn,PgError]` — Parses `url` (`postgres://...` or `postgresql://...`) and connects to the PostgreSQL server.
+- `pub fun PgConn.FromStream(stream: net.TcpStream, config: PgConfig) -> Result[PgConn,PgError]` — Runs the PostgreSQL v3.0 startup and authentication handshake over an already-connected plaintext `TcpStream`.
+- `pub fun PgConn.FromTransport(transport: Transport, config: PgConfig) -> Result[PgConn,PgError]` — Runs the PostgreSQL v3.0 startup and authentication handshake over an established `Transport`.
+- `pub fun PgConn.IsClosed(self) -> Bool` — Returns `true` if this connection has been closed.
+- `pub fun PgConn.TxStatus(self) -> TxStatus` — Returns the most recent `TxStatus` reported by PostgreSQL (`Idle`, `InTx`, or `Failed`).
+- `pub fun PgConn.ServerParam(self, name: String) -> String` — Looks up a server runtime parameter reported via `ParameterStatus` (e.g. `"server_version"`).
+- `pub fun PgConn.Close(var self)` — Sends `Terminate` (`'X'`) and closes the underlying transport (idempotent).
+- `pub fun PgConn.Ping(var self) -> Result[Unit,PgError]` — Verifies the connection is alive by executing `SELECT 1`.
+- `pub fun PgConn.Exec(var self, sql: String) -> Result[QueryResult,PgError]` — Executes a simple query (`'Q'`) and returns its `QueryResult` (discarding any result rows).
+- `pub fun PgConn.Query(var self, sql: String) -> Result[QueryResult,PgError]` — Executes a simple query (`'Q'`) and returns its `QueryResult` including all columns and rows.
+- `pub fun PgConn.QueryParams(var self, sql: String, params: List[PgValue]) -> Result[QueryResult,PgError]` — Executes a parameterized extended query (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`)
+- `pub fun PgConn.ExecParams(var self, sql: String, params: List[PgValue]) -> Result[QueryResult,PgError]` — Executes a parameterized extended command (`Parse` + `Bind` + `Execute` + `Sync`)
+- `pub fun PgConn.Prepare(var self, name: String, sql: String) -> Result[PreparedStatement,PgError]` — Creates a named server-side prepared statement (`Parse` + `Describe('S')` + `Sync`).
+- `pub fun PgConn.QueryPrepared(var self, name: String, params: List[PgValue]) -> Result[QueryResult,PgError]` — Executes a previously prepared statement `name` with `params` and returns all rows.
+- `pub fun PgConn.ExecPrepared(var self, name: String, params: List[PgValue]) -> Result[QueryResult,PgError]` — Executes a previously prepared statement `name` with `params` and discards rows.
+- `pub fun PgConn.ClosePrepared(var self, name: String) -> Result[Unit,PgError]` — Deallocates a named prepared statement on the server (`Close('S')` + `Sync`).
+- `pub fun PgConn.Begin(var self) -> Result[Unit,PgError]` — Begins a database transaction (`BEGIN`).
+- `pub fun PgConn.Commit(var self) -> Result[Unit,PgError]` — Commits the current database transaction (`COMMIT`).
+- `pub fun PgConn.Rollback(var self) -> Result[Unit,PgError]` — Rolls back the current database transaction (`ROLLBACK`).
+- `pub fun PgConn.Cancel(self) -> Result[Unit,PgError]` — Sends an out-of-band `CancelRequest` on a fresh TCP connection to cancel the currently running query.
+- `pub fun StringToBytes(s: String) -> List[U8]` — Converts a `String` into a fresh `List[U8]` containing its raw bytes.
+- `pub fun BytesToString(bytes: List[U8]) -> String` — Converts a `List[U8]` into a `String` preserving all raw bytes.
+- `pub fun CloneBytes(bytes: List[U8]) -> List[U8]` — Returns a shallow copy of `bytes`.
+- `pub fun BytesToHex(bytes: List[U8]) -> String` — Encodes `bytes` into a lowercase hexadecimal string.
+- `pub fun HexToBytes(s: String) -> Result[List[U8],String]` — Decodes a hexadecimal string into raw bytes.
+- `pub fun Base64EncodeBytes(bytes: List[U8]) -> String` — Encodes raw bytes using standard Base64 with `=` padding.
+- `pub fun Base64DecodeBytes(s: String) -> Result[List[U8],String]` — Decodes a standard Base64 string into raw bytes.
+- `pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool` — Compares two byte lists in constant time (with respect to contents when lengths match).
+- `pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool` — Compares two byte lists for equality.
+- `pub fun Md5Bytes(data: List[U8]) -> List[U8]` — Computes the 16-byte RFC 1321 MD5 digest of `data`.
+- `pub fun Md5Hex(data: String) -> String` — Computes the 32-character lowercase hexadecimal RFC 1321 MD5 digest of `data`.
+- `pub fun ComputeMd5Password(user: String, password: String, salt: List[U8]) -> Result[String,String]` — Computes the PostgreSQL `AuthenticationMD5Password` response: `"md5" + md5(md5(password + user) + salt)`.
+- `pub fun Sha256OfBytes(data: List[U8]) -> List[U8]` — Computes the 32-byte FIPS 180-4 SHA-256 digest of raw bytes via `hmac.Sha256Bytes`.
+- `pub fun HmacSha256Bytes(key: List[U8], msg: List[U8]) -> List[U8]` — Computes the 32-byte RFC 2104 HMAC-SHA-256 of `msg` using raw `key` bytes.
+- `pub fun HmacSha256Hex(key: List[U8], msg: List[U8]) -> String` — Computes the 64-character lowercase hex HMAC-SHA-256 digest.
+- `pub fun Pbkdf2HmacSha256(password: List[U8], salt: List[U8], iterations: I64, dkLen: I64) -> Result[List[U8],String]` — Derives `dkLen` bytes via RFC 2898 PBKDF2-HMAC-SHA-256 (`iterations >= 1`).
+- `pub const MAX_SCRAM_ITERATIONS: I64` — Maximum allowed SCRAM-SHA-256 PBKDF2 iteration count to prevent server-induced DoS.
+- `pub struct ScramClient { /* private fields */ }` — Stateful RFC 5802 / RFC 7677 SCRAM-SHA-256 client authenticator.
+- `pub fun ScramClient.NewWithUser(user: String, password: String, clientNonce: String) -> ScramClient` — Creates a SCRAM-SHA-256 client with an explicit `user`, `password`, and `clientNonce`.
+- `pub fun ScramClient.New(password: String, clientNonce: String) -> ScramClient` — Creates a SCRAM-SHA-256 client for PostgreSQL (`n=` empty authzid/user) with `password` and `clientNonce`.
+- `pub fun ScramClient.ClientFirstMessage(self) -> String` — Returns the SCRAM `client-first-message` (`n,,n=<user>,r=<clientNonce>`).
+- `pub fun ScramClient.ProcessServerFirst(var self, serverFirst: String) -> Result[String,String]` — Processes the server's `server-first-message` (`r=...,s=...,i=...`), computes and stores
+- `pub fun ScramClient.VerifyServerFinal(self, serverFinal: String) -> Result[Unit,String]` — Verifies the server's `server-final-message` (`v=<base64-server-signature>`) in constant time.
+- `pub struct PgRow { pub columns: List[ColumnInfo] pub rawFields: List[Option[List[U8]]] /* private fields */ }` — A single row returned by a PostgreSQL query, with typed index and name-based getters.
+- `pub fun PgRow.New(columns: List[ColumnInfo], rawFields: List[Option[List[U8]]]) -> PgRow` — Creates a `PgRow` from column metadata and raw wire field values.
+- `pub fun PgRow.Len(self) -> I64` — Returns the number of columns in this row.
+- `pub fun PgRow.ColumnIndex(self, name: String) -> Option[I64]` — Finds the zero-based column index matching `name`, or `.None` if absent.
+- `pub fun PgRow.Column(self, idx: I64) -> Option[ColumnInfo]` — Returns column metadata at zero-based index `idx`, or `.None` if out of range.
+- `pub fun PgRow.IsNull(self, idx: I64) -> Bool` — Returns `true` if the column at `idx` is SQL `NULL` (or out of bounds).
+- `pub fun PgRow.IsNullByName(self, name: String) -> Bool` — Returns `true` if the column named `name` is SQL `NULL` (or not found).
+- `pub fun PgRow.GetString(self, idx: I64) -> Result[String,String]` — Reads column `idx` as a UTF-8 `String` (errors if `NULL` or out of bounds).
+- `pub fun PgRow.GetI64(self, idx: I64) -> Result[I64,String]` — Reads column `idx` as a 64-bit signed integer `I64`.
+- `pub fun PgRow.GetF64(self, idx: I64) -> Result[F64,String]` — Reads column `idx` as a 64-bit floating-point number `F64`.
+- `pub fun PgRow.GetBool(self, idx: I64) -> Result[Bool,String]` — Reads column `idx` as a `Bool` (`t`/`f`, `true`/`false`, `1`/`0`, or 1-byte binary).
+- `pub fun PgRow.GetBytes(self, idx: I64) -> Result[List[U8],String]` — Reads column `idx` as raw `List[U8]` bytes (decodes PostgreSQL `\x...` / escape `BYTEA` in text format).
+- `pub fun PgRow.GetValue(self, idx: I64) -> Result[PgValue,String]` — Automatically decodes column `idx` into a typed `PgValue` based on its PostgreSQL `typeOid`.
+- `pub fun PgRow.GetOptString(self, idx: I64) -> Result[Option[String],String]` — Reads column `idx` as an optional `String` (`.None` if SQL `NULL`).
+- `pub fun PgRow.GetOptI64(self, idx: I64) -> Result[Option[I64],String]` — Reads column `idx` as an optional `I64` (`.None` if SQL `NULL`).
+- `pub fun PgRow.GetOptF64(self, idx: I64) -> Result[Option[F64],String]` — Reads column `idx` as an optional `F64` (`.None` if SQL `NULL`).
+- `pub fun PgRow.GetOptBool(self, idx: I64) -> Result[Option[Bool],String]` — Reads column `idx` as an optional `Bool` (`.None` if SQL `NULL`).
+- `pub fun PgRow.GetOptBytes(self, idx: I64) -> Result[Option[List[U8]],String]` — Reads column `idx` as an optional `List[U8]` (`.None` if SQL `NULL`).
+- `pub fun PgRow.GetStringByName(self, name: String) -> Result[String,String]` — Reads the column named `name` as a `String`.
+- `pub fun PgRow.GetI64ByName(self, name: String) -> Result[I64,String]` — Reads the column named `name` as an `I64`.
+- `pub fun PgRow.GetF64ByName(self, name: String) -> Result[F64,String]` — Reads the column named `name` as an `F64`.
+- `pub fun PgRow.GetBoolByName(self, name: String) -> Result[Bool,String]` — Reads the column named `name` as a `Bool`.
+- `pub fun PgRow.GetBytesByName(self, name: String) -> Result[List[U8],String]` — Reads the column named `name` as a `List[U8]`.
+- `pub fun PgRow.GetValueByName(self, name: String) -> Result[PgValue,String]` — Reads the column named `name` as a typed `PgValue`.
+- `pub struct QueryResult { pub columns: List[ColumnInfo] pub rows: List[PgRow] pub commandTag: String pub rowsAffected: I64 }` — Complete result of a PostgreSQL simple or extended query.
+- `pub fun QueryResult.Empty() -> QueryResult` — Constructs an empty `QueryResult`.
+- `pub fun ParseCommandTagRowsAffected(tag: String) -> I64` — Parses the row count from a PostgreSQL `CommandComplete` tag (e.g., `"INSERT 0 1"` -> `1`, `"UPDATE 3"` -> `3`).
+- `pub fun EncodeStartupMessage(params: Map[String,String]) -> List[U8]` — Encodes a PostgreSQL v3.0 `StartupMessage` (no leading type tag).
+- `pub fun EncodeCancelRequest(processId: I32, secretKey: I32) -> List[U8]` — Encodes a PostgreSQL `CancelRequest` message (16 bytes, no leading type tag).
+- `pub fun EncodeSslRequest() -> List[U8]` — Encodes a PostgreSQL `SSLRequest` message (8 bytes, no leading type tag).
+- `pub fun EncodePasswordMessage(password: String) -> List[U8]` — Encodes a `PasswordMessage` (`'p'`) for cleartext or MD5 authentication.
+- `pub fun EncodeSaslInitialResponse(mechanism: String, initialResponse: List[U8]) -> List[U8]` — Encodes a `SASLInitialResponse` (`'p'`) message for SCRAM-SHA-256 startup.
+- `pub fun EncodeSaslResponse(data: List[U8]) -> List[U8]` — Encodes a `SASLResponse` (`'p'`) message (raw SASL challenge response bytes, not null-terminated).
+- `pub fun EncodeQuery(sql: String) -> List[U8]` — Encodes a Simple Query (`'Q'`) message.
+- `pub fun EncodeParse(stmtName: String, sql: String, paramOids: List[I32]) -> List[U8]` — Encodes an Extended Query `Parse` (`'P'`) message.
+- `pub fun EncodeBind(portalName: String, stmtName: String, paramFormats: List[I16], params: List[Option[List[U8]]], resultFormats: List[I16]) -> List[U8]` — Encodes an Extended Query `Bind` (`'B'`) message.
+- `pub fun EncodeDescribe(kind: U8, name: String) -> List[U8]` — Encodes a `Describe` (`'D'`) message (`kind` must be `b'S'` for statement or `b'P'` for portal).
+- `pub fun EncodeDescribeStatement(name: String) -> List[U8]` — Encodes a `Describe` (`'D'`) message targeting a prepared statement (`'S'`).
+- `pub fun EncodeDescribePortal(name: String) -> List[U8]` — Encodes a `Describe` (`'D'`) message targeting a bound portal (`'P'`).
+- `pub fun EncodeExecute(portalName: String, maxRows: I32) -> List[U8]` — Encodes an `Execute` (`'E'`) message (`maxRows = 0` fetches all rows).
+- `pub fun EncodeSync() -> List[U8]` — Encodes a `Sync` (`'S'`) message.
+- `pub fun EncodeFlush() -> List[U8]` — Encodes a `Flush` (`'H'`) message.
+- `pub fun EncodeClose(kind: U8, name: String) -> List[U8]` — Encodes a `Close` (`'C'`) message (`kind` must be `b'S'` for statement or `b'P'` for portal).
+- `pub fun EncodeCloseStatement(name: String) -> List[U8]` — Encodes a `Close` (`'C'`) message targeting a prepared statement (`'S'`).
+- `pub fun EncodeClosePortal(name: String) -> List[U8]` — Encodes a `Close` (`'C'`) message targeting a portal (`'P'`).
+- `pub fun EncodeTerminate() -> List[U8]` — Encodes a `Terminate` (`'X'`) message.
+- `pub enum AuthRequest { Ok CleartextPassword Md5Password(List[U8]) Sasl(List[String]) SaslContinue(List[U8]) SaslFinal(List[U8]) Unsupported(I32) }` — Authentication sub-messages carried inside PostgreSQL `Authentication` (`'R'`) frames.
+- `pub enum BackendMessage { Authentication(AuthRequest) ParameterStatus(String, String) BackendKeyData(I32, I32) ReadyForQuery(TxStatus) RowDescription(List[ColumnInfo]) DataRow(List[Option[List[U8]]]) CommandComplete(String) EmptyQueryResponse ErrorResponse(PgError) NoticeResponse(PgError) ParseComplete BindComplete CloseComplete NoData ParameterDescription(List[I32]) PortalSuspended NotificationResponse(I32, String, String) Unknown(U8, List[U8]) }` — Decoded PostgreSQL v3.0 backend wire protocol message.
+- `pub fun DecodeBackendMessage(buf: List[U8], offset: I64) -> Result[Option[AnonPos(BackendMessage,I64)],String]` — Incrementally decodes a single PostgreSQL backend wire message from `buf` starting at `offset`.
+- `pub struct PgPool { pub config: PgConfig /* private fields */ }`
+- `pub fun PgPool.New(config: PgConfig, maxConns: I64) -> PgPool` — Thread-safe connection pool managing reusable idle `PgConn` connections with bounded capacity.
+- `pub fun PgPool.NewWithIdle(config: PgConfig, maxConns: I64, maxIdle: I64) -> PgPool` — Creates a new `PgPool` with explicit `maxConns` and `maxIdle` limits.
+- `pub fun PgPool.IdleCount(self) -> I64` — Returns the current number of idle connections cached in the pool.
+- `pub fun PgPool.ActiveCount(self) -> I64` — Returns the number of connections currently checked out from the pool.
+- `pub fun PgPool.MaxConns(self) -> I64` — Returns the configured maximum total connection capacity of the pool.
+- `pub fun PgPool.TotalCount(self) -> I64` — Returns the current total number of open connections (`ActiveCount() + IdleCount()`).
+- `pub fun PgPool.IsClosed(self) -> Bool` — Returns `true` if the pool has been closed.
+- `pub fun PgPool.Acquire(var self) -> Result[PgConn,PgError]` — Acquires a connection from the idle cache or opens a new connection if under `maxConns`.
+- `pub fun PgPool.Release(var self, conn: PgConn)` — Returns a previously acquired connection back to the pool (or closes it if unhealthy/over capacity).
+- `pub fun PgPool.Exec(var self, sql: String) -> Result[QueryResult,PgError]` — Acquires a pooled connection, runs `Exec(sql)`, and releases the connection.
+- `pub fun PgPool.Query(var self, sql: String) -> Result[QueryResult,PgError]` — Acquires a pooled connection, runs `Query(sql)`, and releases the connection.
+- `pub fun PgPool.ExecParams(var self, sql: String, params: List[PgValue]) -> Result[QueryResult,PgError]` — Acquires a pooled connection, runs `ExecParams(sql, params)`, and releases the connection.
+- `pub fun PgPool.QueryParams(var self, sql: String, params: List[PgValue]) -> Result[QueryResult,PgError]` — Acquires a pooled connection, runs `QueryParams(sql, params)`, and releases the connection.
+- `pub fun PgPool.Close(var self)` — Closes all idle connections and prevents future acquisitions (idempotent).
+- `pub const PG_PROTOCOL_V3: I32` — PostgreSQL wire protocol version 3.0 (`(3 << 16) | 0`).
+- `pub const PG_CANCEL_REQUEST_CODE: I32` — PostgreSQL CancelRequest magic code (`(1234 << 16) | 5678`).
+- `pub const PG_SSL_REQUEST_CODE: I32` — PostgreSQL SSLRequest magic code (`(1234 << 16) | 5679`).
+- `pub const DEFAULT_PG_PORT: I64` — Default PostgreSQL TCP port.
+- `pub const MAX_BACKEND_MESSAGE_LEN: I64` — Maximum accepted backend wire message length (64 MiB) to prevent unbounded memory allocation.
+- `pub const FORMAT_TEXT: I16` — Wire format code for PostgreSQL text encoding.
+- `pub const FORMAT_BINARY: I16` — Wire format code for PostgreSQL binary encoding.
+- `pub const OID_UNKNOWN: I32` — Wire format code for PostgreSQL binary encoding.
+- `pub const OID_BOOL: I32`
+- `pub const OID_BYTEA: I32`
+- `pub const OID_CHAR: I32`
+- `pub const OID_NAME: I32`
+- `pub const OID_INT8: I32`
+- `pub const OID_INT2: I32`
+- `pub const OID_INT4: I32`
+- `pub const OID_TEXT: I32`
+- `pub const OID_OID: I32`
+- `pub const OID_JSON: I32`
+- `pub const OID_FLOAT4: I32`
+- `pub const OID_FLOAT8: I32`
+- `pub const OID_BPCHAR: I32`
+- `pub const OID_VARCHAR: I32`
+- `pub const OID_DATE: I32`
+- `pub const OID_TIME: I32`
+- `pub const OID_TIMESTAMP: I32`
+- `pub const OID_TIMESTAMPTZ: I32`
+- `pub const OID_NUMERIC: I32`
+- `pub const OID_UUID: I32`
+- `pub const OID_JSONB: I32`
+- `pub const OID_BOOL_ARRAY: I32`
+- `pub const OID_INT4_ARRAY: I32`
+- `pub const OID_TEXT_ARRAY: I32`
+- `pub const OID_VARCHAR_ARRAY: I32`
+- `pub const OID_INT8_ARRAY: I32`
+- `pub fun HasEmbeddedNul(s: String) -> Bool` — Returns `true` if `s` contains an embedded NUL (`0x00`) byte.
+- `pub fun ValidateCString(s: String, fieldName: String) -> Result[Unit,String]` — Validates that `s` does not contain embedded NUL (`0x00`) bytes, which would truncate PostgreSQL C-strings.
+- `pub struct PgConfig { pub host: String pub port: I64 pub user: String pub password: String pub database: String pub applicationName: String pub sslMode: String pub connectTimeoutMs: I64 pub readTimeoutMs: I64 pub extraParams: Map[String,String] pub rootCaPem: String pub serverName: String }` — PostgreSQL connection configuration parameters.
+- `pub fun PgConfig.Default() -> PgConfig` — Creates a default `PgConfig` (`127.0.0.1:5432`, user `"postgres"`, database `"postgres"`).
+- `pub fun PgConfig.New(host: String, port: I64, user: String, password: String, database: String) -> PgConfig` — Creates a `PgConfig` with explicit connection credentials.
+- `pub fun PgConfig.WithApplicationName(self, appName: String) -> PgConfig` — Returns a copy of this configuration with a custom `applicationName`.
+- `pub fun PgConfig.WithTimeouts(self, connectTimeoutMs: I64, readTimeoutMs: I64) -> PgConfig` — Returns a copy of this configuration with custom connect and read timeouts in milliseconds.
+- `pub fun PgConfig.WithSslMode(self, sslMode: String) -> PgConfig` — Returns a copy of this configuration with a custom `sslmode`
+- `pub fun PgConfig.WithRootCaPem(self, pem: String) -> PgConfig` — Returns a copy of this configuration with a custom PEM root CA bundle for TLS verification.
+- `pub fun PgConfig.WithServerName(self, name: String) -> PgConfig` — Returns a copy of this configuration with an explicit TLS server name for SNI/hostname checks.
+- `pub fun PgConfig.StartupParams(self) -> Map[String,String]` — Builds the key-value parameter map sent in the PostgreSQL v3.0 `StartupMessage`.
+- `pub enum Transport { Plain(net.TcpStream) Tls(tls.TlsStream) }` — A PostgreSQL wire connection carried over plaintext TCP or TLS 1.3.
+- `pub fun Transport.ReadInto(var self, buf: List[U8], max: I64) -> Result[I64,io.IoError]` — Appends up to `max` bytes from the transport into `buf` and returns the byte count.
+- `pub fun Transport.WriteAll(var self, data: Slice[U8]) -> Result[Unit,io.IoError]` — Writes all bytes of `data` to the transport.
+- `pub fun Transport.SetReadTimeoutMs(var self, ms: I64)` — Sets the read timeout on the underlying transport (milliseconds; `<= 0` disables).
+- `pub fun Transport.SetWriteTimeoutMs(var self, ms: I64)` — Sets the write timeout on the underlying transport (milliseconds; `<= 0` disables).
+- `pub fun Transport.IsTls(self) -> Bool` — Returns `true` if this transport is encrypted with TLS.
+- `pub fun Transport.Close(var self)` — Closes the underlying TCP or TLS stream (idempotent).
+- `pub fun ParseConnUrl(url: String) -> Result[PgConfig,String]` — Parses a PostgreSQL connection URL (`postgres://` or `postgresql://`) into a `PgConfig`.
+- `pub enum TxStatus { Idle InTx Failed }` — Backend transaction status reported in `ReadyForQuery` (`'Z'`).
+- `pub fun TxStatus.FromByte(b: U8) -> Option[TxStatus]` — Decodes a `ReadyForQuery` transaction indicator byte (`'I'`, `'T'`, `'E'`).
+- `pub fun TxStatus.ToByte(self) -> U8` — Encodes this transaction status into its single wire byte (`'I'`, `'T'`, `'E'`).
+- `pub struct PgError { pub severity: String pub severityNonLocalized: String pub code: String pub message: String pub detail: String pub hint: String pub position: String pub where: String pub schema: String pub table: String pub column: String pub dataType: String pub constraint: String pub isServerError: Bool }` — Structured PostgreSQL server error (`ErrorResponse`), server notice (`NoticeResponse`),
+- `pub fun PgError.Client(message: String) -> PgError` — Constructs a client-side / transport `PgError` with no SQLSTATE code.
+- `pub fun PgError.Server(severity: String, code: String, message: String, detail: String, hint: String) -> PgError` — Constructs a server `PgError` with the common fields populated.
+- `pub fun PgError.IsUniqueViolation(self) -> Bool` — Returns `true` if the SQLSTATE is `23505` (`unique_violation`).
+- `pub fun PgError.IsForeignKeyViolation(self) -> Bool` — Returns `true` if the SQLSTATE is `23503` (`foreign_key_violation`).
+- `pub fun PgError.IsNotNullViolation(self) -> Bool` — Returns `true` if the SQLSTATE is `23502` (`not_null_violation`).
+- `pub fun PgError.IsCheckViolation(self) -> Bool` — Returns `true` if the SQLSTATE is `23514` (`check_violation`).
+- `pub fun PgError.IsSerializationFailure(self) -> Bool` — Returns `true` if the SQLSTATE is `40001` (`serialization_failure`).
+- `pub fun PgError.IsDeadlockDetected(self) -> Bool` — Returns `true` if the SQLSTATE is `40P01` (`deadlock_detected`).
+- `pub fun PgError.ToString(self) -> String`
+- `pub fun DecodeErrorFields(payload: List[U8]) -> Result[PgError,String]` — Parses the field list payload of a PostgreSQL `ErrorResponse` (`'E'`) or `NoticeResponse` (`'N'`).
+- `pub fun DecodePgTextArray(text: String, elemOid: I32) -> Result[List[PgValue],String]` — Decodes a 1D PostgreSQL text array literal (`{...}`) into `List[PgValue]`.
+- `pub enum PgValue { Null Bool(Bool) Int(I64) Float(F64) Text(String) Bytes(List[U8]) Json(String) Timestamp(String) Numeric(String) Uuid(String) Array(List[PgValue]) }` — Typed PostgreSQL parameter / column value.
+- `pub fun PgValue.IsNull(self) -> Bool` — Returns `true` if this value is `PgValue.Null`.
+- `pub fun PgValue.ParamFormatCode(self) -> I16` — Returns the wire format code (`FORMAT_TEXT` or `FORMAT_BINARY`) used when binding this parameter.
+- `pub fun PgValue.ParamOid(self) -> I32` — Returns the suggested PostgreSQL type OID for `Parse` (`OID_UNKNOWN` lets PostgreSQL infer the type from SQL context).
+- `pub fun PgValue.ToParamBytes(self) -> Option[List[U8]]` — Encodes this value into PostgreSQL `Bind` parameter wire bytes (`.None` for SQL `NULL`).
+- `pub struct ColumnInfo { pub name: String pub tableOid: I32 pub columnAttrNum: I16 pub typeOid: I32 pub typeSize: I16 pub typeModifier: I32 pub formatCode: I16 }` — Column metadata reported in a PostgreSQL `RowDescription` (`'T'`) message.
+- `pub fun DecodeByteaText(text: String) -> Result[List[U8],String]` — Decodes a PostgreSQL text-format `BYTEA` field (both modern `\x...` hex format and legacy octal escape format).
+- `pub fun EncodeByteaHex(bytes: List[U8]) -> String` — Encodes raw bytes as a PostgreSQL hex-format `BYTEA` literal (`\x...`).
+

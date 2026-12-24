@@ -1,0 +1,12 @@
+import postgres
+
+pub fun Main() -> I64 {
+	match postgres.ParseConnUrl("postgres://user:pass@127.0.0.1:5432/appdb") {
+		.Ok(cfg) => Println("pg host=" + cfg.host + " db=" + cfg.database)
+		.Err(e) => {
+			Println("error: " + e)
+			return 1
+		}
+	}
+	0
+}

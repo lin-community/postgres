@@ -1,0 +1,283 @@
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+
+import std.net
+
+import std.rand
+
+import std.time
+
+import tls
+
+struct PgPoolState {
+	idle: List[PgConn]
+	activeIds: Set[I64]
+	nextConnId: I64
+	maxConns: I64
+	maxIdle: I64
+	closed: Bool
+}
+
+pub struct PgPool {
+	pub config: PgConfig
+	state: Mutex[PgPoolState]
+}
+
+def PgPool {
+	/// Thread-safe connection pool managing reusable idle `PgConn` connections with bounded capacity.
+
+	// --- Connection Pool ---
+
+	/// Creates a new `PgPool` with `maxConns` (defaults to `4` if `<= 0`) and `maxIdle = maxConns`.
+	pub fun New(config: PgConfig, maxConns: I64) -> PgPool {
+		let cap = if maxConns <= 0 { DEFAULT_POOL_MAX_CONNS } else { maxConns }
+		PgPool.NewWithIdle(config, cap, cap)
+	}
+
+	/// Creates a new `PgPool` with explicit `maxConns` and `maxIdle` limits.
+
+	pub fun NewWithIdle(config: PgConfig, maxConns: I64, maxIdle: I64) -> PgPool {
+		let cap = if maxConns <= 0 { DEFAULT_POOL_MAX_CONNS } else { maxConns }
+		let idleCap = if maxIdle < 0 {
+			0
+		} else if maxIdle > cap {
+			cap
+		} else {
+			maxIdle
+		}
+		let empty: List[PgConn] = []
+		let active: Set[I64] = []
+		PgPool{
+			config: config
+			state: Mutex[PgPoolState].New(PgPoolState{
+				idle: empty
+				activeIds: active
+				nextConnId: 1
+				maxConns: cap
+				maxIdle: idleCap
+				closed: false
+			})
+		}
+	}
+
+	/// Returns the current number of idle connections cached in the pool.
+
+	pub fun IdleCount(self) -> I64 {
+		let out = box (0 as I64)
+		self.state.With((st) => {
+			*out = (*st).idle.Len()
+		})
+		*out
+	}
+
+	/// Returns the number of connections currently checked out from the pool.
+
+	pub fun ActiveCount(self) -> I64 {
+		let out = box (0 as I64)
+		self.state.With((st) => {
+			*out = (*st).activeIds.Len()
+		})
+		*out
+	}
+
+	/// Returns the configured maximum total connection capacity of the pool.
+
+	pub fun MaxConns(self) -> I64 {
+		let out = box (0 as I64)
+		self.state.With((st) => {
+			*out = (*st).maxConns
+		})
+		*out
+	}
+
+	/// Returns the current total number of open connections (`ActiveCount() + IdleCount()`).
+
+	pub fun TotalCount(self) -> I64 {
+		let out = box (0 as I64)
+		self.state.With((st) => {
+			*out = (*st).activeIds.Len() + (*st).idle.Len()
+		})
+		*out
+	}
+
+	/// Returns `true` if the pool has been closed.
+
+	pub fun IsClosed(self) -> Bool {
+		let out = box false
+		self.state.With((st) => {
+			*out = (*st).closed
+		})
+		*out
+	}
+
+	/// Acquires a connection from the idle cache or opens a new connection if under `maxConns`.
+
+	pub fun Acquire(var self) -> PgConn ! PgError {
+		let reused = box Option[PgConn].None
+		let reservedId = box (0 as I64)
+		let errMsg = box ""
+		self.state.With((st) => {
+			if (*st).closed {
+				*errMsg = "postgres: connection pool is closed"
+				return
+			}
+			for (*st).idle.Len() > 0 {
+				if let .Some(popped) = (*st).idle.Pop() {
+					var conn = popped
+					if !conn.IsClosed() {
+						let cid = (*st).nextConnId
+						(*st).nextConnId += 1
+						conn.poolId = cid
+						(*st).activeIds.Add(cid)
+						*reused = .Some(conn)
+						return
+					}
+				}
+			}
+			if (*st).activeIds.Len() >= (*st).maxConns {
+				*errMsg = "postgres: connection pool exhausted (maxConns=" + (*st).maxConns.ToString() + ")"
+				return
+			}
+			let cid = (*st).nextConnId
+			(*st).nextConnId += 1
+			(*st).activeIds.Add(cid)
+			*reservedId = cid
+		})
+
+		if *errMsg != "" { return .Err(PgError.Client(*errMsg)) }
+		match *reused {
+			.Some(c) => return .Ok(c)
+			.None => {}
+		}
+
+		let cid = *reservedId
+		var conn = match PgConn.Connect(self.config) {
+			.Ok(c) => c
+			.Err(e) => {
+				self.state.With((st) => {
+					_ = (*st).activeIds.Delete(cid)
+				})
+				return .Err(e)
+			}
+		}
+
+		let closedDuringConnect = box false
+		self.state.With((st) => {
+			if (*st).closed {
+				_ = (*st).activeIds.Delete(cid)
+				*closedDuringConnect = true
+			}
+		})
+		if *closedDuringConnect {
+			conn.Close()
+			return .Err(PgError.Client("postgres: connection pool is closed"))
+		}
+
+		conn.poolId = cid
+		.Ok(conn)
+	}
+
+	/// Returns a previously acquired connection back to the pool (or closes it if unhealthy/over capacity).
+	///
+	/// Duplicate releases of the same checked-out connection or releases of foreign connections are ignored.
+
+	pub fun Release(var self, conn: PgConn) {
+		var c = conn
+		let cid = c.poolId
+		if cid <= 0 { return }
+
+		let owned = box false
+		let poolClosed = box false
+		self.state.With((st) => {
+			if !(*st).activeIds.Has(cid) { return }
+			_ = (*st).activeIds.Delete(cid)
+			*owned = true
+			*poolClosed = (*st).closed
+		})
+		if !(*owned) { return }
+
+		c.poolId = 0
+		if *poolClosed || c.IsClosed() {
+			c.Close()
+			return
+		}
+		if c.TxStatus() != .Idle {
+			if let .Err(_) = c.Rollback() {
+				c.Close()
+				return
+			}
+			if c.TxStatus() != .Idle {
+				c.Close()
+				return
+			}
+		}
+
+		let cached = box false
+		self.state.With((st) => {
+			if !(*st).closed && (*st).idle.Len() < (*st).maxIdle {
+				(*st).idle.Push(c)
+				*cached = true
+			}
+		})
+		if !(*cached) {
+			c.Close()
+		}
+	}
+
+	/// Acquires a pooled connection, runs `Exec(sql)`, and releases the connection.
+
+	pub fun Exec(var self, sql: String) -> QueryResult ! PgError {
+		var conn = try self.Acquire()
+		let res = conn.Exec(sql)
+		self.Release(conn)
+		res
+	}
+
+	/// Acquires a pooled connection, runs `Query(sql)`, and releases the connection.
+
+	pub fun Query(var self, sql: String) -> QueryResult ! PgError {
+		var conn = try self.Acquire()
+		let res = conn.Query(sql)
+		self.Release(conn)
+		res
+	}
+
+	/// Acquires a pooled connection, runs `ExecParams(sql, params)`, and releases the connection.
+
+	pub fun ExecParams(var self, sql: String, params: List[PgValue]) -> QueryResult ! PgError {
+		var conn = try self.Acquire()
+		let res = conn.ExecParams(sql, params)
+		self.Release(conn)
+		res
+	}
+
+	/// Acquires a pooled connection, runs `QueryParams(sql, params)`, and releases the connection.
+
+	pub fun QueryParams(var self, sql: String, params: List[PgValue]) -> QueryResult ! PgError {
+		var conn = try self.Acquire()
+		let res = conn.QueryParams(sql, params)
+		self.Release(conn)
+		res
+	}
+
+	/// Closes all idle connections and prevents future acquisitions (idempotent).
+
+	pub fun Close(var self) {
+		let toClose: List[PgConn] = []
+		self.state.With((st) => {
+			(*st).closed = true
+			for (*st).idle.Len() > 0 {
+				if let .Some(conn) = (*st).idle.Pop() {
+					toClose.Push(conn)
+				}
+			}
+		})
+		var i: I64 = 0
+		for i < toClose.Len() {
+			var conn = toClose[i]
+			conn.Close()
+			i += 1
+		}
+	}
+}

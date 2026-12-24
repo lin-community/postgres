@@ -1,0 +1,531 @@
+import std.strings
+
+fun BuildColumnIndex(columns: List[ColumnInfo]) -> Map[String, I64] {
+	let idxMap: Map[String, I64] = [:]
+	var i: I64 = 0
+	for i < columns.Len() {
+		let name = columns[i].name
+		if !idxMap.Has(name) {
+			idxMap.Set(name, i)
+		}
+		i += 1
+	}
+	idxMap
+}
+
+/// A single row returned by a PostgreSQL query, with typed index and name-based getters.
+pub struct PgRow {
+	pub columns: List[ColumnInfo]
+	pub rawFields: List[?List[U8]]
+	colIndex: Map[String, I64]
+}
+
+def PgRow {
+	/// Creates a `PgRow` from column metadata and raw wire field values.
+	pub fun New(columns: List[ColumnInfo], rawFields: List[?List[U8]]) -> PgRow {
+		PgRow{
+			columns: columns
+			rawFields: rawFields
+			colIndex: BuildColumnIndex(columns)
+		}
+	}
+
+	/// Creates a `PgRow` reusing a pre-built column-name index shared across rows in a result set.
+	fun NewWithIndex(columns: List[ColumnInfo], colIndex: Map[String, I64], rawFields: List[?List[U8]]) -> PgRow {
+		PgRow{ columns: columns; rawFields: rawFields; colIndex: colIndex }
+	}
+
+	/// Returns the number of columns in this row.
+
+	pub fun Len(self) -> I64 {
+		self.rawFields.Len()
+	}
+
+	/// Finds the zero-based column index matching `name`, or `.None` if absent.
+
+	pub fun ColumnIndex(self, name: String) -> ?I64 {
+		self.colIndex.Get(name)
+	}
+
+	/// Returns column metadata at zero-based index `idx`, or `.None` if out of range.
+
+	pub fun Column(self, idx: I64) -> ?ColumnInfo {
+		if idx < 0 || idx >= self.columns.Len() { return .None }
+		.Some(self.columns[idx])
+	}
+
+	/// Returns `true` if the column at `idx` is SQL `NULL` (or out of bounds).
+
+	pub fun IsNull(self, idx: I64) -> Bool {
+		if idx < 0 || idx >= self.rawFields.Len() { return true }
+		match self.rawFields[idx] {
+			.None => true
+			.Some(_) => false
+		}
+	}
+
+	/// Returns `true` if the column named `name` is SQL `NULL` (or not found).
+
+	pub fun IsNullByName(self, name: String) -> Bool {
+		match self.ColumnIndex(name) {
+			.Some(idx) => self.IsNull(idx)
+			.None => true
+		}
+	}
+
+	fun RequireField(self, idx: I64) -> List[U8] ! String {
+		if idx < 0 || idx >= self.rawFields.Len() {
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
+		}
+		match self.rawFields[idx] {
+			.Some(bs) => .Ok(bs)
+			.None => .Err("postgres: column " + idx.ToString() + " is NULL")
+		}
+	}
+
+	fun ResolveName(self, name: String) -> I64 ! String {
+		match self.ColumnIndex(name) {
+			.Some(idx) => .Ok(idx)
+			.None => .Err("postgres: column not found: " + name)
+		}
+	}
+
+	/// Reads column `idx` as a UTF-8 `String` (errors if `NULL` or out of bounds).
+
+	pub fun GetString(self, idx: I64) -> String ! String {
+		let bs = try self.RequireField(idx)
+		.Ok(BytesToString(bs))
+	}
+
+	/// Reads column `idx` as a 64-bit signed integer `I64`.
+
+	pub fun GetI64(self, idx: I64) -> I64 ! String {
+		let s = try self.GetString(idx)
+		match I64.Parse(s) {
+			.Some(v) => .Ok(v)
+			.None => .Err("postgres: cannot parse column " + idx.ToString() + " as I64: " + s)
+		}
+	}
+
+	/// Reads column `idx` as a 64-bit floating-point number `F64`.
+
+	pub fun GetF64(self, idx: I64) -> F64 ! String {
+		let s = try self.GetString(idx)
+		let t = s.Trim()
+		let lower = t.ToAsciiLower()
+		if lower == "nan" { return .Ok(0.0 / 0.0) }
+		if lower == "infinity" || lower == "inf" { return .Ok(1.0 / 0.0) }
+		if lower == "-infinity" || lower == "-inf" { return .Ok(-1.0 / 0.0) }
+		match F64.Parse(t) {
+			.Some(v) => .Ok(v)
+			.None => .Err("postgres: cannot parse column " + idx.ToString() + " as F64: " + s)
+		}
+	}
+
+	/// Reads column `idx` as a `Bool` (`t`/`f`, `true`/`false`, `1`/`0`, or 1-byte binary).
+
+	pub fun GetBool(self, idx: I64) -> Bool ! String {
+		let bs = try self.RequireField(idx)
+		if idx < self.columns.Len() && self.columns[idx].formatCode == FORMAT_BINARY {
+			if bs.Len() != 1 { return .Err("postgres: invalid binary BOOL length") }
+			return .Ok(bs[0] != 0 as U8)
+		}
+		let lower = BytesToString(bs).Trim().ToAsciiLower()
+		if lower == "t" || lower == "true" || lower == "1" || lower == "yes" || lower == "on" {
+			return .Ok(true)
+		}
+		if lower == "f" || lower == "false" || lower == "0" || lower == "no" || lower == "off" {
+			return .Ok(false)
+		}
+		.Err("postgres: cannot parse column " + idx.ToString() + " as Bool: " + lower)
+	}
+
+	/// Reads column `idx` as raw `List[U8]` bytes (decodes PostgreSQL `\x...` / escape `BYTEA` in text format).
+
+	pub fun GetBytes(self, idx: I64) -> List[U8] ! String {
+		let bs = try self.RequireField(idx)
+		if idx < self.columns.Len() && self.columns[idx].formatCode == FORMAT_BINARY {
+			return .Ok(CloneBytes(bs))
+		}
+		if idx < self.columns.Len() && self.columns[idx].typeOid == OID_BYTEA {
+			return DecodeByteaText(BytesToString(bs))
+		}
+		// If column metadata isn't OID_BYTEA (e.g., unit test without OID), still decode `\x` hex bytea if present.
+		let s = BytesToString(bs)
+		if s.Len() >= 2 && s.ByteAt(0) == b'\\' && (s.ByteAt(1) == b'x' || s.ByteAt(1) == b'X') {
+			return DecodeByteaText(s)
+		}
+		.Ok(CloneBytes(bs))
+	}
+
+	/// Automatically decodes column `idx` into a typed `PgValue` based on its PostgreSQL `typeOid`.
+
+	pub fun GetValue(self, idx: I64) -> PgValue ! String {
+		if idx < 0 || idx >= self.rawFields.Len() {
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
+		}
+		if self.IsNull(idx) { return .Ok(.Null) }
+		let oid = if idx < self.columns.Len() { self.columns[idx].typeOid } else { OID_TEXT }
+		if oid == OID_BOOL { return .Ok(.Bool(try self.GetBool(idx))) }
+		if oid == OID_INT2 || oid == OID_INT4 || oid == OID_INT8 || oid == OID_OID {
+			return .Ok(.Int(try self.GetI64(idx)))
+		}
+		if oid == OID_FLOAT4 || oid == OID_FLOAT8 {
+			return .Ok(.Float(try self.GetF64(idx)))
+		}
+		if oid == OID_BYTEA { return .Ok(.Bytes(try self.GetBytes(idx))) }
+		if oid == OID_JSON || oid == OID_JSONB {
+			return .Ok(.Json(try self.GetString(idx)))
+		}
+		if oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ {
+			return .Ok(.Timestamp(try self.GetString(idx)))
+		}
+		if oid == OID_NUMERIC { return .Ok(.Numeric(try self.GetString(idx))) }
+		if oid == OID_UUID { return .Ok(.Uuid(try self.GetString(idx))) }
+		if oid == OID_BOOL_ARRAY {
+			return .Ok(.Array(try DecodePgTextArray(try self.GetString(idx), OID_BOOL)))
+		}
+		if oid == OID_INT4_ARRAY {
+			return .Ok(.Array(try DecodePgTextArray(try self.GetString(idx), OID_INT4)))
+		}
+		if oid == OID_INT8_ARRAY {
+			return .Ok(.Array(try DecodePgTextArray(try self.GetString(idx), OID_INT8)))
+		}
+		if oid == OID_TEXT_ARRAY || oid == OID_VARCHAR_ARRAY {
+			return .Ok(.Array(try DecodePgTextArray(try self.GetString(idx), OID_TEXT)))
+		}
+		.Ok(.Text(try self.GetString(idx)))
+	}
+
+	/// Reads column `idx` as an optional `String` (`.None` if SQL `NULL`).
+
+	pub fun GetOptString(self, idx: I64) -> ?String ! String {
+		if idx < 0 || idx >= self.rawFields.Len() {
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
+		}
+		if self.IsNull(idx) { return .Ok(.None) }
+		.Ok(.Some(try self.GetString(idx)))
+	}
+
+	/// Reads column `idx` as an optional `I64` (`.None` if SQL `NULL`).
+
+	pub fun GetOptI64(self, idx: I64) -> ?I64 ! String {
+		if idx < 0 || idx >= self.rawFields.Len() {
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
+		}
+		if self.IsNull(idx) { return .Ok(.None) }
+		.Ok(.Some(try self.GetI64(idx)))
+	}
+
+	/// Reads column `idx` as an optional `F64` (`.None` if SQL `NULL`).
+
+	pub fun GetOptF64(self, idx: I64) -> ?F64 ! String {
+		if idx < 0 || idx >= self.rawFields.Len() {
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
+		}
+		if self.IsNull(idx) { return .Ok(.None) }
+		.Ok(.Some(try self.GetF64(idx)))
+	}
+
+	/// Reads column `idx` as an optional `Bool` (`.None` if SQL `NULL`).
+
+	pub fun GetOptBool(self, idx: I64) -> ?Bool ! String {
+		if idx < 0 || idx >= self.rawFields.Len() {
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
+		}
+		if self.IsNull(idx) { return .Ok(.None) }
+		.Ok(.Some(try self.GetBool(idx)))
+	}
+
+	/// Reads column `idx` as an optional `List[U8]` (`.None` if SQL `NULL`).
+
+	pub fun GetOptBytes(self, idx: I64) -> ?List[U8] ! String {
+		if idx < 0 || idx >= self.rawFields.Len() {
+			return .Err("postgres: column index out of bounds: " + idx.ToString())
+		}
+		if self.IsNull(idx) { return .Ok(.None) }
+		.Ok(.Some(try self.GetBytes(idx)))
+	}
+
+	/// Reads the column named `name` as a `String`.
+
+	pub fun GetStringByName(self, name: String) -> String ! String {
+		let idx = try self.ResolveName(name)
+		self.GetString(idx)
+	}
+
+	/// Reads the column named `name` as an `I64`.
+
+	pub fun GetI64ByName(self, name: String) -> I64 ! String {
+		let idx = try self.ResolveName(name)
+		self.GetI64(idx)
+	}
+
+	/// Reads the column named `name` as an `F64`.
+
+	pub fun GetF64ByName(self, name: String) -> F64 ! String {
+		let idx = try self.ResolveName(name)
+		self.GetF64(idx)
+	}
+
+	/// Reads the column named `name` as a `Bool`.
+
+	pub fun GetBoolByName(self, name: String) -> Bool ! String {
+		let idx = try self.ResolveName(name)
+		self.GetBool(idx)
+	}
+
+	/// Reads the column named `name` as a `List[U8]`.
+
+	pub fun GetBytesByName(self, name: String) -> List[U8] ! String {
+		let idx = try self.ResolveName(name)
+		self.GetBytes(idx)
+	}
+
+	/// Reads the column named `name` as a typed `PgValue`.
+
+	pub fun GetValueByName(self, name: String) -> PgValue ! String {
+		let idx = try self.ResolveName(name)
+		self.GetValue(idx)
+	}
+}
+
+/// Complete result of a PostgreSQL simple or extended query.
+pub struct QueryResult {
+	pub columns: List[ColumnInfo]
+	pub rows: List[PgRow]
+	pub commandTag: String
+	pub rowsAffected: I64
+}
+
+def QueryResult {
+	/// Constructs an empty `QueryResult`.
+	pub fun Empty() -> QueryResult {
+		let cols: List[ColumnInfo] = []
+		let rows: List[PgRow] = []
+		QueryResult{
+			columns: cols
+			rows: rows
+			commandTag: ""
+			rowsAffected: 0
+		}
+	}
+}
+
+/// Parses the row count from a PostgreSQL `CommandComplete` tag (e.g., `"INSERT 0 1"` -> `1`, `"UPDATE 3"` -> `3`).
+pub fun ParseCommandTagRowsAffected(tag: String) -> I64 {
+	let t = tag.Trim()
+	if t == "" { return 0 }
+	// Extract the last whitespace-delimited token; if it is a non-negative integer, that's the row count.
+	var lastSpace: I64 = -1
+	var i: I64 = 0
+	for i < t.Len() {
+		if t.ByteAt(i) == b' ' {
+			lastSpace = i
+		}
+		i += 1
+	}
+	if lastSpace < 0 || lastSpace + 1 >= t.Len() { return 0 }
+	let numStr = t.Slice(lastSpace + 1, t.Len())
+	match I64.Parse(numStr) {
+		.Some(n) => if n >= 0 { n } else { 0 }
+		.None => 0
+	}
+}
+
+// --- Frontend Wire Message Encoders ---
+
+/// Encodes a PostgreSQL v3.0 `StartupMessage` (no leading type tag).
+pub fun EncodeStartupMessage(params: Map[String, String]) -> List[U8] {
+	var out: List[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8]
+	PushI32BE(out, PG_PROTOCOL_V3)
+	var keys = params.Keys()
+	keys.Sort()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		let v = params.GetOr(k, "")
+		PushCString(out, k)
+		PushCString(out, v)
+		i += 1
+	}
+	out.Push(0 as U8)
+	BackfillLengthPrefix(var out, 0)
+}
+
+/// Encodes a PostgreSQL `CancelRequest` message (16 bytes, no leading type tag).
+pub fun EncodeCancelRequest(processId: I32, secretKey: I32) -> List[U8] {
+	let out: List[U8] = []
+	PushI32BE(out, 16 as I32)
+	PushI32BE(out, PG_CANCEL_REQUEST_CODE)
+	PushI32BE(out, processId)
+	PushI32BE(out, secretKey)
+	out
+}
+
+/// Encodes a PostgreSQL `SSLRequest` message (8 bytes, no leading type tag).
+pub fun EncodeSslRequest() -> List[U8] {
+	let out: List[U8] = []
+	PushI32BE(out, 8 as I32)
+	PushI32BE(out, PG_SSL_REQUEST_CODE)
+	out
+}
+
+/// Encodes a `PasswordMessage` (`'p'`) for cleartext or MD5 authentication.
+pub fun EncodePasswordMessage(password: String) -> List[U8] {
+	var out = BeginFramedMessage(b'p')
+	PushCString(out, password)
+	FinishFramedMessage(var out)
+}
+
+/// Encodes a `SASLInitialResponse` (`'p'`) message for SCRAM-SHA-256 startup.
+pub fun EncodeSaslInitialResponse(mechanism: String, initialResponse: List[U8]) -> List[U8] {
+	var out = BeginFramedMessage(b'p')
+	PushCString(out, mechanism)
+	if initialResponse.Len() == 0 {
+		PushI32BE(out, -1 as I32)
+	} else {
+		PushI32BE(out, initialResponse.Len() as I32)
+		PushBytes(out, initialResponse)
+	}
+	FinishFramedMessage(var out)
+}
+
+/// Encodes a `SASLResponse` (`'p'`) message (raw SASL challenge response bytes, not null-terminated).
+pub fun EncodeSaslResponse(data: List[U8]) -> List[U8] {
+	var out = BeginFramedMessage(b'p')
+	PushBytes(out, data)
+	FinishFramedMessage(var out)
+}
+
+/// Encodes a Simple Query (`'Q'`) message.
+pub fun EncodeQuery(sql: String) -> List[U8] {
+	var out = BeginFramedMessage(b'Q')
+	PushCString(out, sql)
+	FinishFramedMessage(var out)
+}
+
+/// Encodes an Extended Query `Parse` (`'P'`) message.
+pub fun EncodeParse(stmtName: String, sql: String, paramOids: List[I32]) -> List[U8] {
+	var out = BeginFramedMessage(b'P')
+	PushCString(out, stmtName)
+	PushCString(out, sql)
+	PushI16BE(out, paramOids.Len() as I16)
+	var i: I64 = 0
+	for i < paramOids.Len() {
+		PushI32BE(out, paramOids[i])
+		i += 1
+	}
+	FinishFramedMessage(var out)
+}
+
+/// Encodes an Extended Query `Bind` (`'B'`) message.
+pub fun EncodeBind(portalName: String, stmtName: String, paramFormats: List[I16], params: List[?List[U8]], resultFormats: List[I16]) -> List[U8] {
+	var out = BeginFramedMessage(b'B')
+	PushCString(out, portalName)
+	PushCString(out, stmtName)
+
+	PushI16BE(out, paramFormats.Len() as I16)
+	var fi: I64 = 0
+	for fi < paramFormats.Len() {
+		PushI16BE(out, paramFormats[fi])
+		fi += 1
+	}
+
+	PushI16BE(out, params.Len() as I16)
+	var pi: I64 = 0
+	for pi < params.Len() {
+		match params[pi] {
+			.None => PushI32BE(out, -1 as I32)
+			.Some(bs) => {
+				PushI32BE(out, bs.Len() as I32)
+				PushBytes(out, bs)
+			}
+		}
+		pi += 1
+	}
+
+	PushI16BE(out, resultFormats.Len() as I16)
+	var ri: I64 = 0
+	for ri < resultFormats.Len() {
+		PushI16BE(out, resultFormats[ri])
+		ri += 1
+	}
+
+	FinishFramedMessage(var out)
+}
+
+/// Encodes a `Describe` (`'D'`) message (`kind` must be `b'S'` for statement or `b'P'` for portal).
+pub fun EncodeDescribe(kind: U8, name: String) -> List[U8] {
+	var out = BeginFramedMessage(b'D')
+	out.Push(kind)
+	PushCString(out, name)
+	FinishFramedMessage(var out)
+}
+
+/// Encodes a `Describe` (`'D'`) message targeting a prepared statement (`'S'`).
+pub fun EncodeDescribeStatement(name: String) -> List[U8] {
+	EncodeDescribe(b'S', name)
+}
+
+/// Encodes a `Describe` (`'D'`) message targeting a bound portal (`'P'`).
+pub fun EncodeDescribePortal(name: String) -> List[U8] {
+	EncodeDescribe(b'P', name)
+}
+
+/// Encodes an `Execute` (`'E'`) message (`maxRows = 0` fetches all rows).
+pub fun EncodeExecute(portalName: String, maxRows: I32) -> List[U8] {
+	var out = BeginFramedMessage(b'E')
+	PushCString(out, portalName)
+	PushI32BE(out, maxRows)
+	FinishFramedMessage(var out)
+}
+
+/// Encodes a `Sync` (`'S'`) message.
+pub fun EncodeSync() -> List[U8] {
+	var out = BeginFramedMessage(b'S')
+	FinishFramedMessage(var out)
+}
+
+/// Encodes a `Flush` (`'H'`) message.
+pub fun EncodeFlush() -> List[U8] {
+	var out = BeginFramedMessage(b'H')
+	FinishFramedMessage(var out)
+}
+
+/// Encodes a `Close` (`'C'`) message (`kind` must be `b'S'` for statement or `b'P'` for portal).
+pub fun EncodeClose(kind: U8, name: String) -> List[U8] {
+	var out = BeginFramedMessage(b'C')
+	out.Push(kind)
+	PushCString(out, name)
+	FinishFramedMessage(var out)
+}
+
+/// Encodes a `Close` (`'C'`) message targeting a prepared statement (`'S'`).
+pub fun EncodeCloseStatement(name: String) -> List[U8] {
+	EncodeClose(b'S', name)
+}
+
+/// Encodes a `Close` (`'C'`) message targeting a portal (`'P'`).
+pub fun EncodeClosePortal(name: String) -> List[U8] {
+	EncodeClose(b'P', name)
+}
+
+/// Encodes a `Terminate` (`'X'`) message.
+pub fun EncodeTerminate() -> List[U8] {
+	var out = BeginFramedMessage(b'X')
+	FinishFramedMessage(var out)
+}
+
+// --- Backend Wire Message Types & Decoder ---
+
+/// Authentication sub-messages carried inside PostgreSQL `Authentication` (`'R'`) frames.
+pub enum AuthRequest {
+	Ok
+	CleartextPassword
+	Md5Password(List[U8])
+	Sasl(List[String])
+	SaslContinue(List[U8])
+	SaslFinal(List[U8])
+	Unsupported(I32)
+}
