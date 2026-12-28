@@ -1,0 +1,67 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestPgWireSimdAndAdversarialBoundaries(t: ^testing.Test) {
+	// Exercise 0/1/7/8/15/16/17/31/32/33B SIMD boundaries in HasEmbeddedNul and ReadCStringAt.
+	for n in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33] {
+		let sb = StringBuilder.WithCapacity(n)
+		for i in 0..n {
+			sb.AppendByte((b'a' as I64 + i % 26) as U8)
+		}
+		let s = sb.Build()
+		t.Assert(!HasEmbeddedNul(s), "unexpected NUL in clean string len=" + n.ToString())
+		t.Assert(HasEmbeddedNul(s + "\0"), "missed NUL at tail len=" + n.ToString())
+		t.Assert(HasEmbeddedNul(s + "\0tail"), "missed NUL in middle len=" + n.ToString())
+
+		let buf: List[U8] = []
+		PushCString(buf, s)
+		let parsed = ReadCStringAt(buf, 0, buf.Len()).Ok() ?? .("bad", -1)
+		t.Equal(parsed.0, s)
+		t.Equal(parsed.1, buf.Len())
+
+		// Unterminated C-string must be rejected.
+		let unterminated = StringToBytes(s)
+		t.Assert(ReadCStringAt(unterminated, 0, unterminated.Len()).IsErr())
+	}
+
+	// Forged huge column count in DataRow / RowDescription / ParameterDescription must be rejected without OOM.
+	let forgedDataRow: List[U8] = [b'D', 0u8, 0u8, 0u8, 6u8, 0x7Fu8, 0xFFu8]
+	t.Assert(DecodeBackendMessage(forgedDataRow, 0).IsErr())
+
+	let forgedRowDesc: List[U8] = [b'T', 0u8, 0u8, 0u8, 6u8, 0x7Fu8, 0xFFu8]
+	t.Assert(DecodeBackendMessage(forgedRowDesc, 0).IsErr())
+
+	let forgedParamDesc: List[U8] = [b't', 0u8, 0u8, 0u8, 6u8, 0x7Fu8, 0xFFu8]
+	t.Assert(DecodeBackendMessage(forgedParamDesc, 0).IsErr())
+
+	// Extended query single-buffer encoding matches individual message encoders byte-for-byte.
+	let params: List[PgValue] = [
+		PgValue.Text("alice@example.com"),
+		PgValue.Int(1234567890),
+		PgValue.Null,
+		PgValue.Bool(true),
+		PgValue.Float(3.5),
+		PgValue.Bytes([1u8, 2u8, 3u8]),
+	]
+	let combined = BuildExtendedQuery("s1", "SELECT $1, $2, $3, $4, $5, $6", params, true, true)
+	let oids: List[I32] = []
+	let fmts: List[I16] = []
+	let rawParams: List[?List[U8]] = []
+	for p in params {
+		oids.Push(p.ParamOid())
+		fmts.Push(p.ParamFormatCode())
+		rawParams.Push(p.ToParamBytes())
+	}
+	let expected: List[U8] = []
+	PushBytes(expected, EncodeParse("s1", "SELECT $1, $2, $3, $4, $5, $6", oids))
+	PushBytes(expected, EncodeBind("", "s1", fmts, rawParams, []))
+	PushBytes(expected, EncodeDescribePortal(""))
+	PushBytes(expected, EncodeExecute("", 0 as I32))
+	PushBytes(expected, EncodeSync())
+	t.Equal(combined.Len(), expected.Len())
+	for i in 0..expected.Len() {
+		t.Equal(combined[i] as I64, expected[i] as I64)
+	}
+}

@@ -3,6 +3,9 @@
 //!
 //! Zero OS or networking dependencies; compiles on all Lin targets.
 
+import core.bits
+import core.mem
+import core.simd
 import std.strings
 
 // --- Protocol Constants & Common Type OIDs ---
@@ -63,28 +66,63 @@ pub const OID_INT8_ARRAY: I32 = 1016 as I32
 
 // --- Big-Endian Binary Framing Helpers ---
 
+@Inline
 fun PushI16BE(buf: List[U8], v: I16) {
-	let u = v as U16 as U32
-	buf.Push(((u >> 8) & (0xFF as U32)) as U8)
-	buf.Push((u & (0xFF as U32)) as U8)
+	let old = buf.Len()
+	buf.Reserve(2)
+	// SAFETY: Reserve(2) guarantees capacity >= old + 2; both bytes are overwritten immediately.
+	unsafe {
+		buf.SetLen(old + 2)
+	}
+	let s = buf.AsSlice()
+	fixed (s) {
+		unsafe {
+			mem.WriteUnaligned[U16]((s.AsPtr() + old) as *U16, bits.SwapBytes16(v as U16))
+		}
+	}
 }
 
+@Inline
 fun PushI32BE(buf: List[U8], v: I32) {
-	let u = v as U32
-	buf.Push(((u >> 24) & (0xFF as U32)) as U8)
-	buf.Push(((u >> 16) & (0xFF as U32)) as U8)
-	buf.Push(((u >> 8) & (0xFF as U32)) as U8)
-	buf.Push((u & (0xFF as U32)) as U8)
+	let old = buf.Len()
+	buf.Reserve(4)
+	// SAFETY: Reserve(4) guarantees capacity >= old + 4; all 4 bytes are overwritten immediately.
+	unsafe {
+		buf.SetLen(old + 4)
+	}
+	let s = buf.AsSlice()
+	fixed (s) {
+		unsafe {
+			mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, bits.SwapBytes32(v as U32))
+		}
+	}
 }
 
 /// Returns `true` if `s` contains an embedded NUL (`0x00`) byte.
 pub fun HasEmbeddedNul(s: String) -> Bool {
+	let raw = s.Bytes()
+	let n = raw.Len()
 	var i: I64 = 0
-	for i < s.Len() {
-		if s.ByteAt(i) == 0 as U8 {
-			return true
+	// SAFETY: `0 <= i <= n == raw.Len()`; SIMD loads check overflow-safe subtraction `n - i >= 16`.
+	fixed (raw) {
+		unsafe {
+			let p = raw.AsPtr()
+			if n >= 16 {
+				let zeroVec = simd.U8x16.Zero()
+				for n - i >= 16 {
+					if simd.U8x16.Load(p + i).EqMask(zeroVec) != 0u32 {
+						return true
+					}
+					i += 16
+				}
+			}
+			for i < n {
+				if *(p + i) == 0u8 {
+					return true
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
 	false
 }
@@ -128,32 +166,81 @@ fun PushBytes(buf: List[U8], src: List[U8]) {
 	AppendBytes(buf, src)
 }
 
+@Inline
 fun ReadI16BE(buf: List[U8], off: I64) -> I16 {
-	let b0 = buf[off] as U32
-	let b1 = buf[off + 1] as U32
-	((b0 << 8) | b1) as U16 as I16
+	let s = buf.AsSlice()
+	if off < 0 || s.Len() - off < 2 {
+		panic "postgres: ReadI16BE out of bounds"
+	}
+	// SAFETY: overflow-safe subtraction check above guarantees 2 readable bytes at `off`.
+	fixed (s) {
+		unsafe {
+			bits.SwapBytes16(mem.ReadUnaligned[U16]((s.AsPtr() + off) as *U16)) as I16
+		}
+	}
 }
 
+@Inline
 fun ReadI32BE(buf: List[U8], off: I64) -> I32 {
-	let b0 = buf[off] as U32
-	let b1 = buf[off + 1] as U32
-	let b2 = buf[off + 2] as U32
-	let b3 = buf[off + 3] as U32
-	((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) as I32
+	let s = buf.AsSlice()
+	if off < 0 || s.Len() - off < 4 {
+		panic "postgres: ReadI32BE out of bounds"
+	}
+	// SAFETY: overflow-safe subtraction check above guarantees 4 readable bytes at `off`.
+	fixed (s) {
+		unsafe {
+			bits.SwapBytes32(mem.ReadUnaligned[U32]((s.AsPtr() + off) as *U32)) as I32
+		}
+	}
 }
 
 fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! PgError {
+	let total = buf.Len()
+	if start < 0 || end < start || end > total {
+		return .Err(PgError.Client("postgres: unterminated C-string in wire message"))
+	}
+	let s = buf.AsSlice()
 	var i = start
-	for i < end {
-		if buf[i] == 0 as U8 {
-			let s = if i > start {
-				String.FromBytes(buf[start..i])
-			} else {
-				""
+	let shortLimit = if end - start > 8 { start + 8 } else { end }
+	// SAFETY: `0 <= start <= i <= shortLimit <= end <= total == s.Len()`.
+	fixed (s) {
+		unsafe {
+			let p = s.AsPtr()
+			for i < shortLimit {
+				if *(p + i) == 0u8 {
+					let text = if i > start {
+						String.FromBytes(buf[start..i])
+					} else {
+						""
+					}
+					return .Ok(.(text, i + 1))
+				}
+				i += 1
 			}
-			return .Ok(.(s, i + 1))
+			if end - i >= 16 {
+				let zeroVec = simd.U8x16.Zero()
+				for end - i >= 16 {
+					let mask = simd.U8x16.Load(p + i).EqMask(zeroVec)
+					if mask != 0u32 {
+						i += bits.TrailingZeros32(mask)
+						let text = String.FromBytes(buf[start..i])
+						return .Ok(.(text, i + 1))
+					}
+					i += 16
+				}
+			}
+			for i < end {
+				if *(p + i) == 0u8 {
+					let text = if i > start {
+						String.FromBytes(buf[start..i])
+					} else {
+						""
+					}
+					return .Ok(.(text, i + 1))
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
 	.Err(PgError.Client("postgres: unterminated C-string in wire message"))
 }
@@ -180,31 +267,54 @@ fun SliceByteList(buf: List[U8], start: I64, end: I64) -> List[U8] {
 	out
 }
 
+/// Starts a tagged backend/frontend frame with a pre-allocated buffer and 5-byte placeholder header.
+fun BeginFramedMessageWithCap(tag: U8, totalCap: I64) -> List[U8] {
+	let cap = if totalCap < 5 { 5 } else { totalCap }
+	let out: List[U8] = List[U8].WithCapacity(cap)
+	out.Push(tag)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out
+}
+
 /// Starts a tagged backend/frontend frame with a 5-byte placeholder header.
 /// Call `FinishFramedMessage` after appending body bytes to patch the length in place.
 fun BeginFramedMessage(tag: U8) -> List[U8] {
-	let out: List[U8] = [tag, 0 as U8, 0 as U8, 0 as U8, 0 as U8]
-	out
+	BeginFramedMessageWithCap(tag, 5)
+}
+
+/// Patches the big-endian length prefix at `lengthOffset` with `out.Len() - lengthOffset`.
+fun PatchLengthPrefixInPlace(out: List[U8], lengthOffset: I64) {
+	if lengthOffset < 0 || out.Len() - lengthOffset < 4 {
+		panic "postgres: PatchLengthPrefixInPlace out of bounds"
+	}
+	let frameLen = out.Len() - lengthOffset
+	let s = out.AsSlice()
+	// SAFETY: overflow-safe subtraction check above guarantees 4 writable bytes at `lengthOffset`.
+	fixed (s) {
+		unsafe {
+			mem.WriteUnaligned[U32]((s.AsPtr() + lengthOffset) as *U32, bits.SwapBytes32(frameLen as U32))
+		}
+	}
 }
 
 /// Patches the big-endian length prefix at `lengthOffset` with `out.Len() - lengthOffset`.
 /// The prefix counts itself plus all following bytes, matching PostgreSQL's framing.
 fun BackfillLengthPrefix(var out: List[U8], lengthOffset: I64) -> List[U8] {
-	let frameLen = out.Len() - lengthOffset
-	out.Set(lengthOffset, ((frameLen >> 24) & 0xFF) as U8)
-	out.Set(lengthOffset + 1, ((frameLen >> 16) & 0xFF) as U8)
-	out.Set(lengthOffset + 2, ((frameLen >> 8) & 0xFF) as U8)
-	out.Set(lengthOffset + 3, (frameLen & 0xFF) as U8)
+	PatchLengthPrefixInPlace(out, lengthOffset)
 	out
 }
 
 /// Patches the big-endian length (body length + 4) of a frame started by `BeginFramedMessage`.
 fun FinishFramedMessage(var out: List[U8]) -> List[U8] {
-	BackfillLengthPrefix(var out, 1)
+	PatchLengthPrefixInPlace(out, 1)
+	out
 }
 
 fun FrameMessage(tag: U8, body: List[U8]) -> List[U8] {
-	var out = BeginFramedMessage(tag)
+	var out = BeginFramedMessageWithCap(tag, 5 + body.Len())
 	AppendBytes(out, body)
 	FinishFramedMessage(var out)
 }

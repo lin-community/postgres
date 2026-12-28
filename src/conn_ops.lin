@@ -439,11 +439,22 @@ def PgConn {
 	pub fun Prepare(var self, name: String, sql: String) -> PreparedStatement ! PgError {
 		try ValidatePgCString(name, "statement name")
 		try ValidatePgCString(sql, "sql")
-		let emptyOids: List[I32] = []
-		let wire: List[U8] = []
-		PushBytes(wire, EncodeParse(name, sql, emptyOids))
-		PushBytes(wire, EncodeDescribeStatement(name))
-		PushBytes(wire, EncodeSync())
+		let wire: List[U8] = List[U8].WithCapacity(21 + name.Len() * 2 + sql.Len())
+		wire.Push(b'P')
+		let parseLenOff = wire.Len()
+		PushI32BE(wire, 0 as I32)
+		PushCString(wire, name)
+		PushCString(wire, sql)
+		PushI16BE(wire, 0 as I16)
+		PatchLengthPrefixInPlace(wire, parseLenOff)
+		wire.Push(b'D')
+		let descLenOff = wire.Len()
+		PushI32BE(wire, 0 as I32)
+		wire.Push(b'S')
+		PushCString(wire, name)
+		PatchLengthPrefixInPlace(wire, descLenOff)
+		wire.Push(b'S')
+		PushI32BE(wire, 4 as I32)
 		try self.WriteWire(wire)
 
 		var paramOids: List[I32] = []
@@ -512,9 +523,15 @@ def PgConn {
 
 	pub fun ClosePrepared(var self, name: String) -> Unit ! PgError {
 		try ValidatePgCString(name, "statement name")
-		let wire: List[U8] = []
-		PushBytes(wire, EncodeCloseStatement(name))
-		PushBytes(wire, EncodeSync())
+		let wire: List[U8] = List[U8].WithCapacity(12 + name.Len())
+		wire.Push(b'C')
+		let closeLenOff = wire.Len()
+		PushI32BE(wire, 0 as I32)
+		wire.Push(b'S')
+		PushCString(wire, name)
+		PatchLengthPrefixInPlace(wire, closeLenOff)
+		wire.Push(b'S')
+		PushI32BE(wire, 4 as I32)
 		try self.WriteWire(wire)
 		_ = try self.DrainQueryResponse(false)
 		.Ok(.())

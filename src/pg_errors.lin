@@ -395,7 +395,7 @@ pub fun EncodeStartupMessage(params: Map[String, String]) -> List[U8] {
 
 /// Encodes a PostgreSQL `CancelRequest` message (16 bytes, no leading type tag).
 pub fun EncodeCancelRequest(processId: I32, secretKey: I32) -> List[U8] {
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(16)
 	PushI32BE(out, 16 as I32)
 	PushI32BE(out, PG_CANCEL_REQUEST_CODE)
 	PushI32BE(out, processId)
@@ -405,7 +405,7 @@ pub fun EncodeCancelRequest(processId: I32, secretKey: I32) -> List[U8] {
 
 /// Encodes a PostgreSQL `SSLRequest` message (8 bytes, no leading type tag).
 pub fun EncodeSslRequest() -> List[U8] {
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(8)
 	PushI32BE(out, 8 as I32)
 	PushI32BE(out, PG_SSL_REQUEST_CODE)
 	out
@@ -413,14 +413,14 @@ pub fun EncodeSslRequest() -> List[U8] {
 
 /// Encodes a `PasswordMessage` (`'p'`) for cleartext or MD5 authentication.
 pub fun EncodePasswordMessage(password: String) -> List[U8] {
-	var out = BeginFramedMessage(b'p')
+	var out = BeginFramedMessageWithCap(b'p', 6 + password.Len())
 	PushCString(out, password)
 	FinishFramedMessage(var out)
 }
 
 /// Encodes a `SASLInitialResponse` (`'p'`) message for SCRAM-SHA-256 startup.
 pub fun EncodeSaslInitialResponse(mechanism: String, initialResponse: List[U8]) -> List[U8] {
-	var out = BeginFramedMessage(b'p')
+	var out = BeginFramedMessageWithCap(b'p', 10 + mechanism.Len() + initialResponse.Len())
 	PushCString(out, mechanism)
 	if initialResponse.Len() == 0 {
 		PushI32BE(out, -1 as I32)
@@ -433,21 +433,21 @@ pub fun EncodeSaslInitialResponse(mechanism: String, initialResponse: List[U8]) 
 
 /// Encodes a `SASLResponse` (`'p'`) message (raw SASL challenge response bytes, not null-terminated).
 pub fun EncodeSaslResponse(data: List[U8]) -> List[U8] {
-	var out = BeginFramedMessage(b'p')
+	var out = BeginFramedMessageWithCap(b'p', 5 + data.Len())
 	PushBytes(out, data)
 	FinishFramedMessage(var out)
 }
 
 /// Encodes a Simple Query (`'Q'`) message.
 pub fun EncodeQuery(sql: String) -> List[U8] {
-	var out = BeginFramedMessage(b'Q')
+	var out = BeginFramedMessageWithCap(b'Q', 6 + sql.Len())
 	PushCString(out, sql)
 	FinishFramedMessage(var out)
 }
 
 /// Encodes an Extended Query `Parse` (`'P'`) message.
 pub fun EncodeParse(stmtName: String, sql: String, paramOids: List[I32]) -> List[U8] {
-	var out = BeginFramedMessage(b'P')
+	var out = BeginFramedMessageWithCap(b'P', 9 + stmtName.Len() + sql.Len() + paramOids.Len() * 4)
 	PushCString(out, stmtName)
 	PushCString(out, sql)
 	PushI16BE(out, paramOids.Len() as I16)
@@ -467,7 +467,16 @@ pub fun EncodeBind(
 	params: List[?List[U8]],
 	resultFormats: List[I16],
 ) -> List[U8] {
-	var out = BeginFramedMessage(b'B')
+	var totalBytes = 13 + portalName.Len() + stmtName.Len() + paramFormats.Len() * 2 + resultFormats.Len() * 2 +
+		params.Len() * 4
+	var k: I64 = 0
+	for k < params.Len() {
+		if let .Some(bs) = params[k] {
+			totalBytes += bs.Len()
+		}
+		k += 1
+	}
+	var out = BeginFramedMessageWithCap(b'B', totalBytes)
 	PushCString(out, portalName)
 	PushCString(out, stmtName)
 
@@ -503,7 +512,7 @@ pub fun EncodeBind(
 
 /// Encodes a `Describe` (`'D'`) message (`kind` must be `b'S'` for statement or `b'P'` for portal).
 pub fun EncodeDescribe(kind: U8, name: String) -> List[U8] {
-	var out = BeginFramedMessage(b'D')
+	var out = BeginFramedMessageWithCap(b'D', 7 + name.Len())
 	out.Push(kind)
 	PushCString(out, name)
 	FinishFramedMessage(var out)
@@ -521,7 +530,7 @@ pub fun EncodeDescribePortal(name: String) -> List[U8] {
 
 /// Encodes an `Execute` (`'E'`) message (`maxRows = 0` fetches all rows).
 pub fun EncodeExecute(portalName: String, maxRows: I32) -> List[U8] {
-	var out = BeginFramedMessage(b'E')
+	var out = BeginFramedMessageWithCap(b'E', 10 + portalName.Len())
 	PushCString(out, portalName)
 	PushI32BE(out, maxRows)
 	FinishFramedMessage(var out)
@@ -529,19 +538,17 @@ pub fun EncodeExecute(portalName: String, maxRows: I32) -> List[U8] {
 
 /// Encodes a `Sync` (`'S'`) message.
 pub fun EncodeSync() -> List[U8] {
-	var out = BeginFramedMessage(b'S')
-	FinishFramedMessage(var out)
+	[b'S', 0u8, 0u8, 0u8, 4u8]
 }
 
 /// Encodes a `Flush` (`'H'`) message.
 pub fun EncodeFlush() -> List[U8] {
-	var out = BeginFramedMessage(b'H')
-	FinishFramedMessage(var out)
+	[b'H', 0u8, 0u8, 0u8, 4u8]
 }
 
 /// Encodes a `Close` (`'C'`) message (`kind` must be `b'S'` for statement or `b'P'` for portal).
 pub fun EncodeClose(kind: U8, name: String) -> List[U8] {
-	var out = BeginFramedMessage(b'C')
+	var out = BeginFramedMessageWithCap(b'C', 7 + name.Len())
 	out.Push(kind)
 	PushCString(out, name)
 	FinishFramedMessage(var out)
@@ -559,8 +566,7 @@ pub fun EncodeClosePortal(name: String) -> List[U8] {
 
 /// Encodes a `Terminate` (`'X'`) message.
 pub fun EncodeTerminate() -> List[U8] {
-	var out = BeginFramedMessage(b'X')
-	FinishFramedMessage(var out)
+	[b'X', 0u8, 0u8, 0u8, 4u8]
 }
 
 // --- Backend Wire Message Types & Decoder ---

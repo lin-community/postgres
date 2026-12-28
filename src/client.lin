@@ -34,19 +34,112 @@ fun SendAllWire(var stream: Transport, bytes: List[U8]) -> Unit ! PgError {
 	}
 }
 
-fun BuildBindInputs(params: List[PgValue]) -> struct(List[I32], List[I16], List[?List[U8]]) {
-	let oids: List[I32] = []
-	let fmts: List[I16] = []
-	let encoded: List[?List[U8]] = []
+fun AppendParamValue(wire: List[U8], p: PgValue) {
+	match p {
+		.Null => PushI32BE(wire, -1 as I32)
+		.Bool(v) => {
+			PushI32BE(wire, 1 as I32)
+			wire.Push(if v { b't' } else { b'f' })
+		}
+		.Int(v) => {
+			let s = v.ToString()
+			PushI32BE(wire, s.Len() as I32)
+			AppendStringBytes(wire, s)
+		}
+		.Float(v) => {
+			let s = v.ToString()
+			PushI32BE(wire, s.Len() as I32)
+			AppendStringBytes(wire, s)
+		}
+		.Text(s) => {
+			PushI32BE(wire, s.Len() as I32)
+			AppendStringBytes(wire, s)
+		}
+		.Bytes(bs) => {
+			PushI32BE(wire, bs.Len() as I32)
+			AppendBytes(wire, bs)
+		}
+		.Json(s) => {
+			PushI32BE(wire, s.Len() as I32)
+			AppendStringBytes(wire, s)
+		}
+		.Timestamp(s) => {
+			PushI32BE(wire, s.Len() as I32)
+			AppendStringBytes(wire, s)
+		}
+		.Numeric(s) => {
+			PushI32BE(wire, s.Len() as I32)
+			AppendStringBytes(wire, s)
+		}
+		.Uuid(s) => {
+			PushI32BE(wire, s.Len() as I32)
+			AppendStringBytes(wire, s)
+		}
+		.Array(_) => {
+			match p.ToParamBytes() {
+				.Some(bs) => {
+					PushI32BE(wire, bs.Len() as I32)
+					AppendBytes(wire, bs)
+				}
+				.None => PushI32BE(wire, -1 as I32)
+			}
+		}
+	}
+}
+
+fun EstimateExtendedQueryBytes(
+	stmtName: String,
+	sql: String,
+	params: List[PgValue],
+	includeParse: Bool,
+	includeDescribe: Bool,
+) -> I64 {
+	let n = params.Len()
+	var total = 28 + stmtName.Len() + n * 6
+	if includeParse {
+		total += 9 + stmtName.Len() + sql.Len() + n * 4
+	}
+	if includeDescribe {
+		total += 7
+	}
 	var i: I64 = 0
-	for i < params.Len() {
-		let p = params[i]
-		oids.Push(p.ParamOid())
-		fmts.Push(p.ParamFormatCode())
-		encoded.Push(p.ToParamBytes())
+	for i < n {
+		match params[i] {
+			.Null => {}
+			.Bool(_) => {
+				total += 1
+			}
+			.Int(_) => {
+				total += 12
+			}
+			.Float(_) => {
+				total += 16
+			}
+			.Text(s) => {
+				total += s.Len()
+			}
+			.Bytes(bs) => {
+				total += bs.Len()
+			}
+			.Json(s) => {
+				total += s.Len()
+			}
+			.Timestamp(s) => {
+				total += s.Len()
+			}
+			.Numeric(s) => {
+				total += s.Len()
+			}
+			.Uuid(s) => {
+				total += s.Len()
+			}
+			.Array(_) => {
+				total += 32
+			}
+		}
 		i += 1
 	}
-	.(oids, fmts, encoded)
+	total
 }
 
 fun BuildExtendedQuery(
@@ -56,18 +149,58 @@ fun BuildExtendedQuery(
 	includeParse: Bool,
 	includeDescribe: Bool,
 ) -> List[U8] {
-	let inputs = BuildBindInputs(params)
-	let resultFmts: List[I16] = []
-	let wire: List[U8] = []
+	let n = params.Len()
+	let wire: List[U8] = List[U8].WithCapacity(EstimateExtendedQueryBytes(stmtName, sql, params, includeParse, includeDescribe))
 	if includeParse {
-		PushBytes(wire, EncodeParse(stmtName, sql, inputs.0))
+		wire.Push(b'P')
+		let parseLenOff = wire.Len()
+		PushI32BE(wire, 0 as I32)
+		PushCString(wire, stmtName)
+		PushCString(wire, sql)
+		PushI16BE(wire, n as I16)
+		var i: I64 = 0
+		for i < n {
+			PushI32BE(wire, params[i].ParamOid())
+			i += 1
+		}
+		PatchLengthPrefixInPlace(wire, parseLenOff)
 	}
-	PushBytes(wire, EncodeBind("", stmtName, inputs.1, inputs.2, resultFmts))
+	// Bind ('B')
+	wire.Push(b'B')
+	let bindLenOff = wire.Len()
+	PushI32BE(wire, 0 as I32)
+	wire.Push(0u8) // empty portalName
+	PushCString(wire, stmtName)
+	PushI16BE(wire, n as I16)
+	var fi: I64 = 0
+	for fi < n {
+		PushI16BE(wire, params[fi].ParamFormatCode())
+		fi += 1
+	}
+	PushI16BE(wire, n as I16)
+	var pi: I64 = 0
+	for pi < n {
+		AppendParamValue(wire, params[pi])
+		pi += 1
+	}
+	PushI16BE(wire, 0 as I16) // resultFormats: empty (all text)
+	PatchLengthPrefixInPlace(wire, bindLenOff)
+
+	// Describe portal ('D', 'P', "")
 	if includeDescribe {
-		PushBytes(wire, EncodeDescribePortal(""))
+		wire.Push(b'D')
+		PushI32BE(wire, 6 as I32)
+		wire.Push(b'P')
+		wire.Push(0u8)
 	}
-	PushBytes(wire, EncodeExecute("", 0 as I32))
-	PushBytes(wire, EncodeSync())
+	// Execute ('E', "", maxRows = 0)
+	wire.Push(b'E')
+	PushI32BE(wire, 9 as I32)
+	wire.Push(0u8)
+	PushI32BE(wire, 0 as I32)
+	// Sync ('S')
+	wire.Push(b'S')
+	PushI32BE(wire, 4 as I32)
 	wire
 }
 

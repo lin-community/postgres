@@ -1,3 +1,5 @@
+import core.bits
+import core.mem
 import std.strings
 
 /// Decoded PostgreSQL v3.0 backend wire protocol message.
@@ -71,14 +73,18 @@ fun DecodeRowDescriptionRange(buf: List[U8], start: I64, end: I64) -> List[Colum
 	if numCols < 0 {
 		return .Err(PgError.Client("postgres: negative column count in RowDescription"))
 	}
-	let cols: List[ColumnInfo] = []
 	var pos = start + 2
+	// Each column requires at least 1 NUL byte + 18 fixed bytes = 19 bytes; guards against forged header OOM.
+	if numCols > (end - pos) / 19 {
+		return .Err(PgError.Client("postgres: truncated column descriptor in RowDescription"))
+	}
+	let cols: List[ColumnInfo] = List[ColumnInfo].WithCapacity(numCols)
 	var i: I64 = 0
 	for i < numCols {
 		let pair = try ReadCStringAt(buf, pos, end)
 		let colName = pair.0
 		pos = pair.1
-		if pos + 18 > end {
+		if end - pos < 18 {
 			return .Err(PgError.Client("postgres: truncated column descriptor in RowDescription"))
 		}
 		let tableOid = ReadI32BE(buf, pos)
@@ -110,24 +116,39 @@ fun DecodeDataRowRange(buf: List[U8], start: I64, end: I64) -> List[?List[U8]] !
 	if numCols < 0 {
 		return .Err(PgError.Client("postgres: negative column count in DataRow"))
 	}
-	let fields: List[?List[U8]] = []
 	var pos = start + 2
+	// Each column requires at least a 4-byte length prefix; guards against forged numCols OOM.
+	if numCols > (end - pos) / 4 {
+		return .Err(PgError.Client("postgres: truncated field length in DataRow"))
+	}
+	let fields: List[?List[U8]] = List[?List[U8]].WithCapacity(numCols)
+	let s = buf.AsSlice()
 	var i: I64 = 0
 	for i < numCols {
-		if pos + 4 > end {
+		if end - pos < 4 {
 			return .Err(PgError.Client("postgres: truncated field length in DataRow"))
 		}
-		let flen = ReadI32BE(buf, pos) as I64
+		// SAFETY: `0 <= pos <= end <= s.Len()` and `end - pos >= 4` verified above.
+		var flen: I64 = 0
+		fixed (s) {
+			unsafe {
+				flen = bits.SwapBytes32(mem.ReadUnaligned[U32]((s.AsPtr() + pos) as *U32)) as I32 as I64
+			}
+		}
 		pos += 4
 		if flen == -1 {
 			fields.Push(.None)
 		} else if flen < -1 {
 			return .Err(PgError.Client("postgres: invalid negative field length in DataRow"))
 		} else {
-			if pos + flen > end {
+			if end - pos < flen {
 				return .Err(PgError.Client("postgres: truncated field data in DataRow"))
 			}
-			fields.Push(.Some(SliceByteList(buf, pos, pos + flen)))
+			let cell: List[U8] = List[U8].WithCapacity(flen)
+			if flen > 0 {
+				cell.AppendSlice(buf[pos..pos + flen])
+			}
+			fields.Push(.Some(cell))
 			pos += flen
 		}
 		i += 1
@@ -141,10 +162,10 @@ fun DecodeParameterDescriptionRange(buf: List[U8], start: I64, end: I64) -> List
 		return .Err(PgError.Client("postgres: truncated ParameterDescription header"))
 	}
 	let count = ReadI16BE(buf, start) as I64
-	if count < 0 || 2 + count * 4 > len {
+	if count < 0 || count > (len - 2) / 4 {
 		return .Err(PgError.Client("postgres: malformed ParameterDescription payload"))
 	}
-	let oids: List[I32] = []
+	let oids: List[I32] = List[I32].WithCapacity(count)
 	var pos = start + 2
 	var i: I64 = 0
 	for i < count {
