@@ -4,10 +4,6 @@ import std.io
 
 import std.net
 
-import std.rand
-
-import std.time
-
 import tls
 
 struct PgPoolState {
@@ -31,14 +27,22 @@ def PgPool {
 
 	/// Creates a new `PgPool` with `maxConns` (defaults to `4` if `<= 0`) and `maxIdle = maxConns`.
 	pub fun New(config: PgConfig, maxConns: I64) -> PgPool {
-		let cap = if maxConns <= 0 { DEFAULT_POOL_MAX_CONNS } else { maxConns }
+		let cap = if maxConns <= 0 {
+			DEFAULT_POOL_MAX_CONNS
+		} else {
+			maxConns
+		}
 		PgPool.NewWithIdle(config, cap, cap)
 	}
 
 	/// Creates a new `PgPool` with explicit `maxConns` and `maxIdle` limits.
 
 	pub fun NewWithIdle(config: PgConfig, maxConns: I64, maxIdle: I64) -> PgPool {
-		let cap = if maxConns <= 0 { DEFAULT_POOL_MAX_CONNS } else { maxConns }
+		let cap = if maxConns <= 0 {
+			DEFAULT_POOL_MAX_CONNS
+		} else {
+			maxConns
+		}
 		let idleCap = if maxIdle < 0 {
 			0
 		} else if maxIdle > cap {
@@ -65,9 +69,9 @@ def PgPool {
 
 	pub fun IdleCount(self) -> I64 {
 		let out = box (0 as I64)
-		self.state.With((st) => {
+		self.state.With { st =>
 			*out = (*st).idle.Len()
-		})
+		}
 		*out
 	}
 
@@ -75,9 +79,9 @@ def PgPool {
 
 	pub fun ActiveCount(self) -> I64 {
 		let out = box (0 as I64)
-		self.state.With((st) => {
+		self.state.With { st =>
 			*out = (*st).activeIds.Len()
-		})
+		}
 		*out
 	}
 
@@ -85,9 +89,9 @@ def PgPool {
 
 	pub fun MaxConns(self) -> I64 {
 		let out = box (0 as I64)
-		self.state.With((st) => {
+		self.state.With { st =>
 			*out = (*st).maxConns
-		})
+		}
 		*out
 	}
 
@@ -95,9 +99,9 @@ def PgPool {
 
 	pub fun TotalCount(self) -> I64 {
 		let out = box (0 as I64)
-		self.state.With((st) => {
+		self.state.With { st =>
 			*out = (*st).activeIds.Len() + (*st).idle.Len()
-		})
+		}
 		*out
 	}
 
@@ -105,9 +109,9 @@ def PgPool {
 
 	pub fun IsClosed(self) -> Bool {
 		let out = box false
-		self.state.With((st) => {
+		self.state.With { st =>
 			*out = (*st).closed
-		})
+		}
 		*out
 	}
 
@@ -117,7 +121,7 @@ def PgPool {
 		let reused = box Option[PgConn].None
 		let reservedId = box (0 as I64)
 		let errMsg = box ""
-		self.state.With((st) => {
+		self.state.With { st =>
 			if (*st).closed {
 				*errMsg = "postgres: connection pool is closed"
 				return
@@ -143,9 +147,11 @@ def PgPool {
 			(*st).nextConnId += 1
 			(*st).activeIds.Add(cid)
 			*reservedId = cid
-		})
+		}
 
-		if *errMsg != "" { return .Err(PgError.Client(*errMsg)) }
+		if *errMsg != "" {
+			return .Err(PgError.Client(*errMsg))
+		}
 		match *reused {
 			.Some(c) => return .Ok(c)
 			.None => {}
@@ -155,20 +161,20 @@ def PgPool {
 		var conn = match PgConn.Connect(self.config) {
 			.Ok(c) => c
 			.Err(e) => {
-				self.state.With((st) => {
+				self.state.With { st =>
 					_ = (*st).activeIds.Delete(cid)
-				})
+				}
 				return .Err(e)
 			}
 		}
 
 		let closedDuringConnect = box false
-		self.state.With((st) => {
+		self.state.With { st =>
 			if (*st).closed {
 				_ = (*st).activeIds.Delete(cid)
 				*closedDuringConnect = true
 			}
-		})
+		}
 		if *closedDuringConnect {
 			conn.Close()
 			return .Err(PgError.Client("postgres: connection pool is closed"))
@@ -185,17 +191,23 @@ def PgPool {
 	pub fun Release(var self, conn: PgConn) {
 		var c = conn
 		let cid = c.poolId
-		if cid <= 0 { return }
+		if cid <= 0 {
+			return
+		}
 
 		let owned = box false
 		let poolClosed = box false
-		self.state.With((st) => {
-			if !(*st).activeIds.Has(cid) { return }
+		self.state.With { st =>
+			if !(*st).activeIds.Has(cid) {
+				return
+			}
 			_ = (*st).activeIds.Delete(cid)
 			*owned = true
 			*poolClosed = (*st).closed
-		})
-		if !(*owned) { return }
+		}
+		if !(*owned) {
+			return
+		}
 
 		c.poolId = 0
 		if *poolClosed || c.IsClosed() {
@@ -214,12 +226,12 @@ def PgPool {
 		}
 
 		let cached = box false
-		self.state.With((st) => {
+		self.state.With { st =>
 			if !(*st).closed && (*st).idle.Len() < (*st).maxIdle {
 				(*st).idle.Push(c)
 				*cached = true
 			}
-		})
+		}
 		if !(*cached) {
 			c.Close()
 		}
@@ -265,14 +277,14 @@ def PgPool {
 
 	pub fun Close(var self) {
 		let toClose: List[PgConn] = []
-		self.state.With((st) => {
+		self.state.With { st =>
 			(*st).closed = true
 			for (*st).idle.Len() > 0 {
 				if let .Some(conn) = (*st).idle.Pop() {
 					toClose.Push(conn)
 				}
 			}
-		})
+		}
 		var i: I64 = 0
 		for i < toClose.Len() {
 			var conn = toClose[i]

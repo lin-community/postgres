@@ -8,7 +8,6 @@
 import std.io
 import std.net
 import std.rand
-import std.time
 import tls
 
 const READ_BUF_COMPACT_THRESHOLD: I64 = 4096
@@ -26,7 +25,9 @@ pub struct PreparedStatement {
 /// Metadata for a server-side prepared statement created by `PgConn.Prepare`.
 
 fun SendAllWire(var stream: Transport, bytes: List[U8]) -> Unit ! PgError {
-	if bytes.Len() == 0 { return .Ok(.()) }
+	if bytes.Len() == 0 {
+		return .Ok(.())
+	}
 	match stream.WriteAll(bytes.AsSlice()) {
 		.Ok(_) => .Ok(.())
 		.Err(e) => .Err(PgError.Client("postgres: tcp send failed: " + e.ToString()))
@@ -48,7 +49,13 @@ fun BuildBindInputs(params: List[PgValue]) -> struct(List[I32], List[I16], List[
 	.(oids, fmts, encoded)
 }
 
-fun BuildExtendedQuery(stmtName: String, sql: String, params: List[PgValue], includeParse: Bool, includeDescribe: Bool) -> List[U8] {
+fun BuildExtendedQuery(
+	stmtName: String,
+	sql: String,
+	params: List[PgValue],
+	includeParse: Bool,
+	includeDescribe: Bool,
+) -> List[U8] {
 	let inputs = BuildBindInputs(params)
 	let resultFmts: List[I16] = []
 	let wire: List[U8] = []
@@ -65,7 +72,7 @@ fun BuildExtendedQuery(stmtName: String, sql: String, params: List[PgValue], inc
 }
 
 fun GenerateScramNonce() -> String ! PgError {
-	let raw = match rand.RandomBytes(SCRAM_NONCE_BYTES) {
+	let raw = match rand.Bytes(SCRAM_NONCE_BYTES) {
 		.Ok(bs) => bs
 		.Err(e) => return .Err(PgError.Client("postgres: CSPRNG failed: " + e.ToString()))
 	}
@@ -75,7 +82,9 @@ fun GenerateScramNonce() -> String ! PgError {
 fun ContainsString(items: List[String], target: String) -> Bool {
 	var i: I64 = 0
 	for i < items.Len() {
-		if items[i] == target { return true }
+		if items[i] == target {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -83,7 +92,8 @@ fun ContainsString(items: List[String], target: String) -> Bool {
 
 fun ValidateSslMode(sslMode: String) -> Unit ! PgError {
 	let mode = sslMode.Trim().ToAsciiLower()
-	if mode == "" || mode == "disable" || mode == "allow" || mode == "prefer" || mode == "require" || mode == "verify-ca" || mode == "verify-full" {
+	if mode == "" || mode == "disable" || mode == "allow" || mode == "prefer" ||
+			mode == "require" || mode == "verify-ca" || mode == "verify-full" {
 		return .Ok(.())
 	}
 	.Err(PgError.Client("postgres: unknown sslmode '" + sslMode + "' (expected disable, allow, prefer, require, verify-ca, or verify-full)"))
@@ -100,7 +110,11 @@ fun SslModeRequiresTls(sslMode: String) -> Bool {
 /// `connectTimeoutMs` is passed to `TcpStream.ConnectWith`; `readTimeoutMs` governs
 /// both read and write I/O timeouts once connected.
 fun ResolveStreamTimeouts(config: PgConfig) -> struct(I64, I64) {
-	let ioTimeout = if config.readTimeoutMs > 0 { config.readTimeoutMs } else { 0 }
+	let ioTimeout = if config.readTimeoutMs > 0 {
+		config.readTimeoutMs
+	} else {
+		0
+	}
 	.(ioTimeout, ioTimeout)
 }
 
@@ -127,7 +141,11 @@ fun OpenTlsTransport(tcp: net.TcpStream, config: PgConfig) -> Transport ! PgErro
 	if responseByte != b'S' {
 		return .Err(PgError.Client("postgres: unexpected SSLRequest response byte " + (responseByte as I64).ToString()))
 	}
-	let serverName = if config.serverName != "" { config.serverName } else { config.host }
+	let serverName = if config.serverName != "" {
+		config.serverName
+	} else {
+		config.host
+	}
 	var tlsConfig = tls.TlsClientConfig.Default()
 	tlsConfig.serverName = serverName
 	let timeouts = ResolveStreamTimeouts(config)

@@ -1,6 +1,7 @@
 @file:When(BuildTarget.IS_TEST)
 
-import hmac
+import std.crypto
+import std.encoding
 import std.testing
 
 // --- Helper Builders for Backend Wire Test Frames ---
@@ -118,7 +119,14 @@ fun MakeCommandCompleteFrame(tag: String) -> List[U8] {
 	MakeBackendFrame(b'C', body)
 }
 
-fun MakeErrorOrNoticeFrame(tag: U8, severity: String, code: String, message: String, detail: String, hint: String) -> List[U8] {
+fun MakeErrorOrNoticeFrame(
+	tag: U8,
+	severity: String,
+	code: String,
+	message: String,
+	detail: String,
+	hint: String,
+) -> List[U8] {
 	let body: List[U8] = []
 	body.Push(b'S')
 	PushCString(body, severity)
@@ -166,7 +174,10 @@ fun TestMd5Rfc1321AndPgPassword(t: ^testing.Test) {
 	t.Equal(Md5Hex("abc"), "900150983cd24fb0d6963f7d28e17f72")
 	t.Equal(Md5Hex("message digest"), "f96b697d7cb7938d525a2f31aaf161d0")
 	t.Equal(Md5Hex("abcdefghijklmnopqrstuvwxyz"), "c3fcd3d76192e4007dfb496cca67e13b")
-	t.Equal(Md5Hex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"), "d174ab98d277d9f5a5611c2c9f419d9f")
+	t.Equal(
+		Md5Hex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
+		"d174ab98d277d9f5a5611c2c9f419d9f",
+	)
 
 	// PostgreSQL MD5 password hash: "md5" + md5(md5(password + user) + salt).
 	let salt: List[U8] = [0x01 as U8, 0x02 as U8, 0x03 as U8, 0x04 as U8]
@@ -241,10 +252,10 @@ fun TestHmacAndPbkdf2Sha256Vectors(t: ^testing.Test) {
 
 @Test
 fun TestHmacModuleParityAndHelperSemantics(t: ^testing.Test) {
-	// Byte/string/hex helpers delegate to lin-community/hmac with identical semantics.
+	// Byte/string/hex helpers delegate to std.crypto and std.encoding with identical semantics.
 	let raw: List[U8] = [0x00 as U8, 0x09 as U8, 0xff as U8, 0x7f as U8]
 	t.Equal(BytesToHex(raw), "0009ff7f")
-	t.Equal(BytesToHex(raw), hmac.BytesToHex(raw))
+	t.Equal(BytesToHex(raw), encoding.HexEncode(raw.AsSlice()))
 	let rawStr = BytesToString(raw)
 	t.Equal(rawStr.Len(), 4)
 	t.Equal(BytesToHex(StringToBytes(rawStr)), "0009ff7f")
@@ -263,7 +274,7 @@ fun TestHmacModuleParityAndHelperSemantics(t: ^testing.Test) {
 		t.Fail("expected odd-length hex to fail")
 	}
 	if let .Err(e) = HexToBytes("zz") {
-		t.Equal(e.message, "invalid_hex: hex: invalid hex digit")
+		t.Equal(e.message, "hex: invalid hex digit")
 	} else {
 		t.Fail("expected invalid hex digit error")
 	}
@@ -277,17 +288,17 @@ fun TestHmacModuleParityAndHelperSemantics(t: ^testing.Test) {
 	t.Assert(!ConstantTimeEqual(raw, flipped), "differing byte lists must not match")
 	t.Assert(!ConstantTimeEqual(raw, short), "different lengths must not match")
 
-	// SHA-256 NIST vector and direct hmac 0.1.4 parity.
+	// SHA-256 NIST vector and std.crypto.Sha256 parity.
 	let abc = StringToBytes("abc")
 	t.Equal(BytesToHex(Sha256OfBytes(abc)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-	t.Equal(BytesToHex(Sha256OfBytes(abc)), BytesToHex(hmac.Sha256Bytes(abc)))
+	t.Equal(BytesToHex(Sha256OfBytes(abc)), encoding.HexEncode(crypto.Sha256(abc.AsSlice()).AsSlice()))
 
-	// HMAC-SHA-256 raw-byte/hex wrappers mirror hmac 0.1.4 and RFC 4231.
+	// HMAC-SHA-256 raw-byte/hex wrappers mirror std.crypto.HmacSha256 and RFC 4231.
 	let key = StringToBytes("Jefe")
 	let msg = StringToBytes("what do ya want for nothing?")
-	t.Equal(BytesToHex(HmacSha256Bytes(key, msg)), BytesToHex(hmac.HmacSha256Bytes(key, msg)))
-	t.Equal(HmacSha256Hex(key, msg), hmac.BytesToHex(hmac.HmacSha256Bytes(key, msg)))
-	t.Equal(HmacSha256Hex(key, msg), hmac.HmacSha256Hex("Jefe", "what do ya want for nothing?"))
+	let expectedMac = encoding.HexEncode(crypto.HmacSha256(key.AsSlice(), msg.AsSlice()).AsSlice())
+	t.Equal(BytesToHex(HmacSha256Bytes(key, msg)), expectedMac)
+	t.Equal(HmacSha256Hex(key, msg), expectedMac)
 	t.Equal(HmacSha256Hex(key, msg), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
 
 	// PBKDF2-HMAC-SHA-256 stays local over hmac primitives: verify multi-block
@@ -334,7 +345,10 @@ fun TestScramSha256Rfc7677Vector(t: ^testing.Test) {
 			""
 		}
 	}
-	t.Equal(clientFinal, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+	t.Equal(
+		clientFinal,
+		"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=",
+	)
 
 	let serverFinal = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
 	if let .Err(e) = client.VerifyServerFinal(serverFinal) {
@@ -473,7 +487,13 @@ fun TestFrontendMessageEncoders(t: ^testing.Test) {
 	t.Equal(parseWire[0], b'P')
 	t.Equal(ReadI32BE(parseWire, 1) as I64 + 1, parseWire.Len())
 
-	let bindWire = EncodeBind("", "s1", [FORMAT_TEXT, FORMAT_BINARY], [.Some(StringToBytes("42")), .None], [FORMAT_TEXT])
+	let bindWire = EncodeBind(
+		"",
+		"s1",
+		[FORMAT_TEXT, FORMAT_BINARY],
+		[.Some(StringToBytes("42")), .None],
+		[FORMAT_TEXT],
+	)
 	t.Equal(bindWire[0], b'B')
 	t.Equal(ReadI32BE(bindWire, 1) as I64 + 1, bindWire.Len())
 
@@ -507,7 +527,11 @@ fun TestWireFramingExactBytes(t: ^testing.Test) {
 	params.Set("user", "u")
 	params.Set("database", "d")
 	let startup = EncodeStartupMessage(params)
-	let expectedStartup: List[U8] = [0 as U8, 0 as U8, 0 as U8, 27 as U8, 0 as U8, 3 as U8, 0 as U8, 0 as U8, b'd', b'a', b't', b'a', b'b', b'a', b's', b'e', 0 as U8, b'd', 0 as U8, b'u', b's', b'e', b'r', 0 as U8, b'u', 0 as U8, 0 as U8]
+	let expectedStartup: List[U8] = [
+		0 as U8, 0 as U8, 0 as U8, 27 as U8, 0 as U8, 3 as U8, 0 as U8, 0 as U8, b'd', b'a', b't',
+		b'a', b'b', b'a', b's', b'e', 0 as U8, b'd', 0 as U8, b'u', b's', b'e', b'r', 0 as U8, b'u',
+		0 as U8, 0 as U8,
+	]
 	t.Equal(startup.Len(), expectedStartup.Len())
 	if startup.Len() == expectedStartup.Len() {
 		var i: I64 = 0
@@ -519,7 +543,10 @@ fun TestWireFramingExactBytes(t: ^testing.Test) {
 
 	// Framed Query: tag + big-endian length (body + 4) + cstring body.
 	let q = EncodeQuery("SELECT 1")
-	let expectedQuery: List[U8] = [b'Q', 0 as U8, 0 as U8, 0 as U8, 13 as U8, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'1', 0 as U8]
+	let expectedQuery: List[U8] = [
+		b'Q', 0 as U8, 0 as U8, 0 as U8, 13 as U8, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'1',
+		0 as U8,
+	]
 	t.Equal(q.Len(), expectedQuery.Len())
 	if q.Len() == expectedQuery.Len() {
 		var i: I64 = 0
@@ -557,27 +584,37 @@ fun TestBackendMessageDecoderAndFraming(t: ^testing.Test) {
 	PushBytes(stream, MakeParameterStatusFrame("server_version", "17.2"))
 	PushBytes(stream, MakeBackendKeyDataFrame(9911 as I32, 424242 as I32))
 	PushBytes(stream, MakeReadyForQueryFrame(b'I'))
-	PushBytes(stream, MakeRowDescriptionFrame([ColumnInfo{
-		name: "id"
-		tableOid: 100 as I32
-		columnAttrNum: 1 as I16
-		typeOid: OID_INT8
-		typeSize: 8 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "note"
-		tableOid: 100 as I32
-		columnAttrNum: 2 as I16
-		typeOid: OID_TEXT
-		typeSize: -1 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}]))
+	PushBytes(stream, MakeRowDescriptionFrame([
+		ColumnInfo{
+			name: "id"
+			tableOid: 100 as I32
+			columnAttrNum: 1 as I16
+			typeOid: OID_INT8
+			typeSize: 8 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "note"
+			tableOid: 100 as I32
+			columnAttrNum: 2 as I16
+			typeOid: OID_TEXT
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+	]))
 	PushBytes(stream, MakeDataRowFrame([.Some(StringToBytes("7")), .None]))
 	PushBytes(stream, MakeCommandCompleteFrame("INSERT 0 1"))
 	PushBytes(stream, MakeSimpleEmptyFrame(b'I'))
-	PushBytes(stream, MakeErrorOrNoticeFrame(b'E', "ERROR", "23505", "duplicate key value", "Key (email)=(a@b.c) already exists.", "Use ON CONFLICT"))
+	PushBytes(stream, MakeErrorOrNoticeFrame(
+		b'E',
+		"ERROR",
+		"23505",
+		"duplicate key value",
+		"Key (email)=(a@b.c) already exists.",
+		"Use ON CONFLICT",
+	))
 	PushBytes(stream, MakeErrorOrNoticeFrame(b'N', "NOTICE", "00000", "relation already exists", "", ""))
 	PushBytes(stream, MakeSimpleEmptyFrame(b'1'))
 	PushBytes(stream, MakeSimpleEmptyFrame(b'2'))
@@ -719,64 +756,80 @@ fun TestPgValueAndPgRowConversions(t: ^testing.Test) {
 	t.Equal(EncodeByteaHex(rawBin), "\\x0001feff")
 
 	// Build a typed PgRow covering all supported SQL types + NULL.
-	let cols: List[ColumnInfo] = [ColumnInfo{
-		name: "flag"
-		tableOid: 0 as I32
-		columnAttrNum: 1 as I16
-		typeOid: OID_BOOL
-		typeSize: 1 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "count"
-		tableOid: 0 as I32
-		columnAttrNum: 2 as I16
-		typeOid: OID_INT8
-		typeSize: 8 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "score"
-		tableOid: 0 as I32
-		columnAttrNum: 3 as I16
-		typeOid: OID_FLOAT8
-		typeSize: 8 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "title"
-		tableOid: 0 as I32
-		columnAttrNum: 4 as I16
-		typeOid: OID_TEXT
-		typeSize: -1 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "blob"
-		tableOid: 0 as I32
-		columnAttrNum: 5 as I16
-		typeOid: OID_BYTEA
-		typeSize: -1 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "meta"
-		tableOid: 0 as I32
-		columnAttrNum: 6 as I16
-		typeOid: OID_JSONB
-		typeSize: -1 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "deleted_at"
-		tableOid: 0 as I32
-		columnAttrNum: 7 as I16
-		typeOid: OID_TEXT
-		typeSize: -1 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}]
-	let fields: List[?List[U8]] = [.Some(StringToBytes("t")), .Some(StringToBytes("123456789")), .Some(StringToBytes("3.25")), .Some(StringToBytes("hello lin")), .Some(StringToBytes("\\x0001feff")), .Some(StringToBytes("{\"ok\":true}")), .None]
+	let cols: List[ColumnInfo] = [
+		ColumnInfo{
+			name: "flag"
+			tableOid: 0 as I32
+			columnAttrNum: 1 as I16
+			typeOid: OID_BOOL
+			typeSize: 1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "count"
+			tableOid: 0 as I32
+			columnAttrNum: 2 as I16
+			typeOid: OID_INT8
+			typeSize: 8 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "score"
+			tableOid: 0 as I32
+			columnAttrNum: 3 as I16
+			typeOid: OID_FLOAT8
+			typeSize: 8 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "title"
+			tableOid: 0 as I32
+			columnAttrNum: 4 as I16
+			typeOid: OID_TEXT
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "blob"
+			tableOid: 0 as I32
+			columnAttrNum: 5 as I16
+			typeOid: OID_BYTEA
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "meta"
+			tableOid: 0 as I32
+			columnAttrNum: 6 as I16
+			typeOid: OID_JSONB
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "deleted_at"
+			tableOid: 0 as I32
+			columnAttrNum: 7 as I16
+			typeOid: OID_TEXT
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+	]
+	let fields: List[?List[U8]] = [
+		.Some(StringToBytes("t")),
+		.Some(StringToBytes("123456789")),
+		.Some(StringToBytes("3.25")),
+		.Some(StringToBytes("hello lin")),
+		.Some(StringToBytes("\\x0001feff")),
+		.Some(StringToBytes(#"{"ok":true}"#)),
+		.None,
+	]
 	let row = PgRow.New(cols, fields)
 	t.Equal(row.Len(), 7)
 	t.Assert(!row.IsNull(0), "col 0 non-null")
@@ -804,7 +857,7 @@ fun TestPgValueAndPgRowConversions(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match row.GetValueByName("meta") {
-		.Ok(.Json(j)) => t.Equal(j, "{\"ok\":true}")
+		.Ok(.Json(j)) => t.Equal(j, #"{"ok":true}"#)
 		_ => t.Fail("expected PgValue.Json for JSONB column")
 	}
 	match row.GetValue(6) {
@@ -820,7 +873,7 @@ fun TestPgValueAndPgRowConversions(t: ^testing.Test) {
 	}
 
 	// Legacy PostgreSQL bytea escape format decoding (`\\` and `\ooo`).
-	match DecodeByteaText("ab\\\\\\000\\377z") {
+	match DecodeByteaText(#"ab\\\000\377z"#) {
 		.Ok(bs) => {
 			t.Equal(bs.Len(), 6)
 			t.Equal(bs[0], b'a')
@@ -848,7 +901,10 @@ fun TestP0FrameLimitScramBoundsOverflowAndNul(t: ^testing.Test) {
 	let twoGbFrame: List[U8] = [b'D']
 	PushI32BE(twoGbFrame, 0x7FFFFFFF as I32)
 	match DecodeBackendMessage(twoGbFrame, 0) {
-		.Err(e) => t.Assert(e.message.Contains("exceeds maximum"), "expected max length error for 2GB frame: " + e.ToString())
+		.Err(e) => t.Assert(
+			e.message.Contains("exceeds maximum"),
+			"expected max length error for 2GB frame: " + e.ToString(),
+		)
 		_ => t.Fail("expected 2GB backend frame to return error")
 	}
 
@@ -863,7 +919,10 @@ fun TestP0FrameLimitScramBoundsOverflowAndNul(t: ^testing.Test) {
 	// PG-6: ParsePositiveIntStrict must detect I64 overflow instead of wrapping around.
 	t.Assert(ParsePositiveIntStrict("9223372036854775807") == .Some(9223372036854775807), "MAX_I64 should parse")
 	t.Assert(ParsePositiveIntStrict("9223372036854775808") == .None, "MAX_I64+1 must fail overflow check")
-	t.Assert(ParsePositiveIntStrict("99999999999999999999999999") == .None, "huge integer string must fail overflow check")
+	t.Assert(
+		ParsePositiveIntStrict("99999999999999999999999999") == .None,
+		"huge integer string must fail overflow check",
+	)
 	var scram2 = ScramClient.New("secret", "clientnonce2")
 	if let .Ok(_) = scram2.ProcessServerFirst("r=clientnonce2srv,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=99999999999999999999999") {
 		t.Fail("expected SCRAM overflowing iteration count to fail")
@@ -895,53 +954,65 @@ fun TestExtendedPgValueTypesAndColumnIndex(t: ^testing.Test) {
 	t.Equal(PgValue.Uuid("550e8400-e29b-41d4-a716-446655440000").ParamOid(), OID_UUID)
 	let arrVal = PgValue.Array([PgValue.Text("a,b"), PgValue.Text("c\"d"), PgValue.Null, PgValue.Int(7)])
 	match arrVal.ToParamBytes() {
-		.Some(bs) => t.Equal(BytesToString(bs), "{\"a,b\",\"c\\\"d\",NULL,7}")
+		.Some(bs) => t.Equal(BytesToString(bs), #"{"a,b","c\"d",NULL,7}"#)
 		.None => t.Fail("expected Array param bytes")
 	}
 
 	// Decoding Timestamp, Numeric, Uuid, and Array OIDs via PgRow.GetValue.
-	let cols: List[ColumnInfo] = [ColumnInfo{
-		name: "created_at"
-		tableOid: 0 as I32
-		columnAttrNum: 1 as I16
-		typeOid: OID_TIMESTAMPTZ
-		typeSize: 8 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "amount"
-		tableOid: 0 as I32
-		columnAttrNum: 2 as I16
-		typeOid: OID_NUMERIC
-		typeSize: -1 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "uid"
-		tableOid: 0 as I32
-		columnAttrNum: 3 as I16
-		typeOid: OID_UUID
-		typeSize: 16 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "tags"
-		tableOid: 0 as I32
-		columnAttrNum: 4 as I16
-		typeOid: OID_TEXT_ARRAY
-		typeSize: -1 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}, ColumnInfo{
-		name: "ids"
-		tableOid: 0 as I32
-		columnAttrNum: 5 as I16
-		typeOid: OID_INT8_ARRAY
-		typeSize: -1 as I16
-		typeModifier: -1 as I32
-		formatCode: FORMAT_TEXT
-	}]
-	let fields: List[?List[U8]] = [.Some(StringToBytes("2026-12-20 12:34:56+00")), .Some(StringToBytes("999999999999999999.123456")), .Some(StringToBytes("550e8400-e29b-41d4-a716-446655440000")), .Some(StringToBytes("{\"hello,world\",\"a\\\"b\",NULL,plain}")), .Some(StringToBytes("{10,20,NULL,30}"))]
+	let cols: List[ColumnInfo] = [
+		ColumnInfo{
+			name: "created_at"
+			tableOid: 0 as I32
+			columnAttrNum: 1 as I16
+			typeOid: OID_TIMESTAMPTZ
+			typeSize: 8 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "amount"
+			tableOid: 0 as I32
+			columnAttrNum: 2 as I16
+			typeOid: OID_NUMERIC
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "uid"
+			tableOid: 0 as I32
+			columnAttrNum: 3 as I16
+			typeOid: OID_UUID
+			typeSize: 16 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "tags"
+			tableOid: 0 as I32
+			columnAttrNum: 4 as I16
+			typeOid: OID_TEXT_ARRAY
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "ids"
+			tableOid: 0 as I32
+			columnAttrNum: 5 as I16
+			typeOid: OID_INT8_ARRAY
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+	]
+	let fields: List[?List[U8]] = [
+		.Some(StringToBytes("2026-12-20 12:34:56+00")),
+		.Some(StringToBytes("999999999999999999.123456")),
+		.Some(StringToBytes("550e8400-e29b-41d4-a716-446655440000")),
+		.Some(StringToBytes(#"{"hello,world","a\"b",NULL,plain}"#)),
+		.Some(StringToBytes("{10,20,NULL,30}")),
+	]
 	let row = PgRow.New(cols, fields)
 	t.Assert(row.ColumnIndex("uid") == .Some(2), "cached column index lookup")
 	t.Assert(row.ColumnIndex("missing") == .None, "missing column index lookup")

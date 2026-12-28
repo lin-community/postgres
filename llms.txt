@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0-dev)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,7 +13,7 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src` [Requires: `HAS_NET`]
+## Module `postgres` [Requires: `HAS_NET`]
 High-level networked PostgreSQL v3.0 client (`PgConn`) and connection pool (`PgPool`)
 - `pub struct PreparedStatement { pub name: String pub sql: String pub paramOids: List[I32] pub columns: List[ColumnInfo] }`
 - `pub struct PgConn { pub processId: I32 pub secretKey: I32 pub txStatus: TxStatus pub serverParams: Map[String,String] pub notices: List[PgError] pub config: PgConfig /* private fields */ }`
@@ -50,7 +50,7 @@ High-level networked PostgreSQL v3.0 client (`PgConn`) and connection pool (`PgP
 - `pub fun Md5Bytes(data: List[U8]) -> List[U8]` — Computes the 16-byte RFC 1321 MD5 digest of `data`.
 - `pub fun Md5Hex(data: String) -> String` — Computes the 32-character lowercase hexadecimal RFC 1321 MD5 digest of `data`.
 - `pub fun ComputeMd5Password(user: String, password: String, salt: List[U8]) -> Result[String,PgError]` — Computes the PostgreSQL `AuthenticationMD5Password` response: `"md5" + md5(md5(password + user) + salt)`.
-- `pub fun Sha256OfBytes(data: List[U8]) -> List[U8]` — Computes the 32-byte FIPS 180-4 SHA-256 digest of raw bytes via `hmac.Sha256Bytes`.
+- `pub fun Sha256OfBytes(data: List[U8]) -> List[U8]` — Computes the 32-byte FIPS 180-4 SHA-256 digest of raw bytes via `std.crypto.Sha256`.
 - `pub fun HmacSha256Bytes(key: List[U8], msg: List[U8]) -> List[U8]` — Computes the 32-byte RFC 2104 HMAC-SHA-256 of `msg` using raw `key` bytes.
 - `pub fun HmacSha256Hex(key: List[U8], msg: List[U8]) -> String` — Computes the 64-character lowercase hex HMAC-SHA-256 digest.
 - `pub fun Pbkdf2HmacSha256(password: List[U8], salt: List[U8], iterations: I64, dkLen: I64) -> Result[List[U8],PgError]` — Derives `dkLen` bytes via RFC 2898 PBKDF2-HMAC-SHA-256 (`iterations >= 1`).
@@ -61,6 +61,24 @@ High-level networked PostgreSQL v3.0 client (`PgConn`) and connection pool (`PgP
 - `pub fun ScramClient.ClientFirstMessage(self) -> String` — Returns the SCRAM `client-first-message` (`n,,n=<user>,r=<clientNonce>`).
 - `pub fun ScramClient.ProcessServerFirst(var self, serverFirst: String) -> Result[String,PgError]` — Processes the server's `server-first-message` (`r=...,s=...,i=...`), computes and stores
 - `pub fun ScramClient.VerifyServerFinal(self, serverFinal: String) -> Result[Unit,PgError]` — Verifies the server's `server-final-message` (`v=<base64-server-signature>`) in constant time.
+- `pub fun PgOidTypeName(typeOid: I32) -> String` — Maps a PostgreSQL type OID to a readable type name.
+- `pub fun PgArrayToJson(items: List[PgValue]) -> String` — Renders a `PgValue.Array` payload as deterministic JSON text.
+- `pub fun DbValueToPg(v: db.DbValue) -> PgValue` — Converts a `db.DbValue` into a `PgValue`.
+- `pub fun PgValueToDb(v: PgValue) -> db.DbValue` — Converts a `PgValue` into a `db.DbValue`.
+- `pub fun ConvertPgParams(params: List[db.DbValue]) -> List[PgValue]` — Pre-allocates and converts `List[db.DbValue]` into `List[PgValue]`.
+- `pub fun ConvertPgResult(res: QueryResult, limits: db.DbLimits) -> Result[db.QueryResult,db.DbError]` — Converts a `QueryResult` into a unified `db.QueryResult`, sharing one column index across rows.
+- `pub fun ConvertPgExecResult(res: QueryResult) -> db.ExecResult` — Converts a `QueryResult` returned by an exec command into a `db.ExecResult`.
+- `pub fun MapPgError(err: PgError) -> db.DbError` — Maps a `PgError` into a structured `db.DbError` using SQLSTATE classes.
+- `pub struct PgPoolConn { /* private fields */ }` — Pooled PostgreSQL connection wrapper implementing `db.DbConn`.
+- `pub fun PgPoolConn.QueryParams(self, sql: String, params: List[db.DbValue]) -> Result[db.QueryResult,db.DbError]`
+- `pub fun PgPoolConn.ExecParams(self, sql: String, params: List[db.DbValue]) -> Result[db.ExecResult,db.DbError]`
+- `pub fun PgPoolConn.Begin(self) -> Result[Unit,db.DbError]`
+- `pub fun PgPoolConn.Commit(self) -> Result[Unit,db.DbError]`
+- `pub fun PgPoolConn.Rollback(self) -> Result[Unit,db.DbError]`
+- `pub fun PgPoolConn.Close(self)`
+- `pub fun WrapPool(pool: PgPool, limits: db.DbLimits) -> db.Database` — Wraps an existing `PgPool` into a unified `db.Database` handle with explicit `limits`.
+- `pub fun OpenDatabaseWithLimits(url: String, maxConns: I64, maxIdle: I64, limits: db.DbLimits) -> Result[db.Database,db.DbError]` — Opens a PostgreSQL-backed `db.Database` using `PgPool.NewWithIdle` and explicit `limits`.
+- `pub fun OpenDatabase(url: String, maxConns: I64, maxIdle: I64) -> Result[db.Database,db.DbError]` — Opens a PostgreSQL-backed `db.Database` using `PgPool.NewWithIdle` and default `db.DbLimits`.
 - `pub struct PgRow { pub columns: List[ColumnInfo] pub rawFields: List[Option[List[U8]]] /* private fields */ }` — A single row returned by a PostgreSQL query, with typed index and name-based getters.
 - `pub fun PgRow.New(columns: List[ColumnInfo], rawFields: List[Option[List[U8]]]) -> PgRow` — Creates a `PgRow` from column metadata and raw wire field values.
 - `pub fun PgRow.Len(self) -> I64` — Returns the number of columns in this row.

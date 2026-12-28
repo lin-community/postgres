@@ -4,7 +4,7 @@
 //!
 //! Zero OS or networking dependencies; compiles on all Lin targets.
 
-import hmac
+import std.crypto
 import std.encoding
 
 // --- Byte & String Conversion Helpers ---
@@ -36,12 +36,12 @@ pub fun CloneBytes(bytes: List[U8]) -> List[U8] {
 
 /// Encodes `bytes` into a lowercase hexadecimal string.
 pub fun BytesToHex(bytes: List[U8]) -> String {
-	hmac.BytesToHex(bytes)
+	encoding.HexEncode(bytes.AsSlice())
 }
 
 /// Decodes a hexadecimal string into raw bytes.
 pub fun HexToBytes(s: String) -> List[U8] ! PgError {
-	match hmac.HexToBytes(s) {
+	match encoding.HexDecode(s) {
 		.Ok(raw) => .Ok(raw)
 		.Err(e) => .Err(PgError.Client(e.ToString()))
 	}
@@ -62,24 +62,50 @@ pub fun Base64DecodeBytes(s: String) -> List[U8] ! PgError {
 
 /// Compares two byte lists in constant time (with respect to contents when lengths match).
 pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool {
-	hmac.EqualBytes(a, b)
+	crypto.ConstantTimeEq(a.AsSlice(), b.AsSlice())
 }
 
 /// Compares two byte lists for equality.
 pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
-	hmac.EqualBytes(a, b)
+	crypto.ConstantTimeEq(a.AsSlice(), b.AsSlice())
 }
 
 // --- Pure-Lin RFC 1321 MD5 ---
 
 fun Md5Rotl32(x: U32, n: U32) -> U32 {
-	x << n | x >> 32 as U32 - n
+	(x << n) | (x >> (32 as U32 - n))
 }
 
 /// Computes the 16-byte RFC 1321 MD5 digest of `data`.
 pub fun Md5Bytes(data: List[U8]) -> List[U8] {
-	let shifts: List[U32] = [7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32]
-	let k: List[U32] = [0xd76aa478 as U32, 0xe8c7b756 as U32, 0x242070db as U32, 0xc1bdceee as U32, 0xf57c0faf as U32, 0x4787c62a as U32, 0xa8304613 as U32, 0xfd469501 as U32, 0x698098d8 as U32, 0x8b44f7af as U32, 0xffff5bb1 as U32, 0x895cd7be as U32, 0x6b901122 as U32, 0xfd987193 as U32, 0xa679438e as U32, 0x49b40821 as U32, 0xf61e2562 as U32, 0xc040b340 as U32, 0x265e5a51 as U32, 0xe9b6c7aa as U32, 0xd62f105d as U32, 0x02441453 as U32, 0xd8a1e681 as U32, 0xe7d3fbc8 as U32, 0x21e1cde6 as U32, 0xc33707d6 as U32, 0xf4d50d87 as U32, 0x455a14ed as U32, 0xa9e3e905 as U32, 0xfcefa3f8 as U32, 0x676f02d9 as U32, 0x8d2a4c8a as U32, 0xfffa3942 as U32, 0x8771f681 as U32, 0x6d9d6122 as U32, 0xfde5380c as U32, 0xa4beea44 as U32, 0x4bdecfa9 as U32, 0xf6bb4b60 as U32, 0xbebfbc70 as U32, 0x289b7ec6 as U32, 0xeaa127fa as U32, 0xd4ef3085 as U32, 0x04881d05 as U32, 0xd9d4d039 as U32, 0xe6db99e5 as U32, 0x1fa27cf8 as U32, 0xc4ac5665 as U32, 0xf4292244 as U32, 0x432aff97 as U32, 0xab9423a7 as U32, 0xfc93a039 as U32, 0x655b59c3 as U32, 0x8f0ccc92 as U32, 0xffeff47d as U32, 0x85845dd1 as U32, 0x6fa87e4f as U32, 0xfe2ce6e0 as U32, 0xa3014314 as U32, 0x4e0811a1 as U32, 0xf7537e82 as U32, 0xbd3af235 as U32, 0x2ad7d2bb as U32, 0xeb86d391 as U32]
+	let shifts: List[U32] = [
+		7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32,
+		7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32,
+		5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32,
+		5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32,
+		4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32,
+		4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32,
+		6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32,
+		6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32,
+	]
+	let k: List[U32] = [
+		0xd76aa478 as U32, 0xe8c7b756 as U32, 0x242070db as U32, 0xc1bdceee as U32,
+		0xf57c0faf as U32, 0x4787c62a as U32, 0xa8304613 as U32, 0xfd469501 as U32,
+		0x698098d8 as U32, 0x8b44f7af as U32, 0xffff5bb1 as U32, 0x895cd7be as U32,
+		0x6b901122 as U32, 0xfd987193 as U32, 0xa679438e as U32, 0x49b40821 as U32,
+		0xf61e2562 as U32, 0xc040b340 as U32, 0x265e5a51 as U32, 0xe9b6c7aa as U32,
+		0xd62f105d as U32, 0x02441453 as U32, 0xd8a1e681 as U32, 0xe7d3fbc8 as U32,
+		0x21e1cde6 as U32, 0xc33707d6 as U32, 0xf4d50d87 as U32, 0x455a14ed as U32,
+		0xa9e3e905 as U32, 0xfcefa3f8 as U32, 0x676f02d9 as U32, 0x8d2a4c8a as U32,
+		0xfffa3942 as U32, 0x8771f681 as U32, 0x6d9d6122 as U32, 0xfde5380c as U32,
+		0xa4beea44 as U32, 0x4bdecfa9 as U32, 0xf6bb4b60 as U32, 0xbebfbc70 as U32,
+		0x289b7ec6 as U32, 0xeaa127fa as U32, 0xd4ef3085 as U32, 0x04881d05 as U32,
+		0xd9d4d039 as U32, 0xe6db99e5 as U32, 0x1fa27cf8 as U32, 0xc4ac5665 as U32,
+		0xf4292244 as U32, 0x432aff97 as U32, 0xab9423a7 as U32, 0xfc93a039 as U32,
+		0x655b59c3 as U32, 0x8f0ccc92 as U32, 0xffeff47d as U32, 0x85845dd1 as U32,
+		0x6fa87e4f as U32, 0xfe2ce6e0 as U32, 0xa3014314 as U32, 0x4e0811a1 as U32,
+		0xf7537e82 as U32, 0xbd3af235 as U32, 0x2ad7d2bb as U32, 0xeb86d391 as U32,
+	]
 
 	let msg = CloneBytes(data)
 	let bitLen = data.Len() as U64 * 8 as U64
@@ -89,7 +115,7 @@ pub fun Md5Bytes(data: List[U8]) -> List[U8] {
 	}
 	var sh: I64 = 0
 	for sh < 64 {
-		msg.Push((bitLen >> sh as U64 & 0xFF as U64) as U8)
+		msg.Push(((bitLen >> (sh as U64)) & (0xFF as U64)) as U8)
 		sh += 8
 	}
 
@@ -98,12 +124,7 @@ pub fun Md5Bytes(data: List[U8]) -> List[U8] {
 	var c0: U32 = 0x98badcfe as U32
 	var d0: U32 = 0x10325476 as U32
 
-	let m: List[U32] = []
-	var mi: I64 = 0
-	for mi < 16 {
-		m.Push(0 as U32)
-		mi += 1
-	}
+	var m: Array[U32, 16] = Array.Zero()
 
 	let mask32: U32 = 0xFFFFFFFF as U32
 	var off: I64 = 0
@@ -114,7 +135,7 @@ pub fun Md5Bytes(data: List[U8]) -> List[U8] {
 			let w1 = msg[off + j * 4 + 1] as U32
 			let w2 = msg[off + j * 4 + 2] as U32
 			let w3 = msg[off + j * 4 + 3] as U32
-			m.Set(j, w0 | w1 << 8 | w2 << 16 | w3 << 24)
+			m[j] = w0 | (w1 << 8) | (w2 << 16) | (w3 << 24)
 			j += 1
 		}
 
@@ -128,16 +149,16 @@ pub fun Md5Bytes(data: List[U8]) -> List[U8] {
 			var f: U32 = 0 as U32
 			var g: I64 = 0
 			if i < 16 {
-				f = b & c | (b ^ mask32) & d
+				f = (b & c) | ((b ^ mask32) & d)
 				g = i
 			} else if i < 32 {
-				f = d & b | (d ^ mask32) & c
+				f = (d & b) | ((d ^ mask32) & c)
 				g = (5 * i + 1) % 16
 			} else if i < 48 {
 				f = b ^ c ^ d
 				g = (3 * i + 5) % 16
 			} else {
-				f = c ^ (b | d ^ mask32)
+				f = c ^ (b | (d ^ mask32))
 				g = 7 * i % 16
 			}
 			let tmp = d
@@ -155,13 +176,13 @@ pub fun Md5Bytes(data: List[U8]) -> List[U8] {
 		off += 64
 	}
 
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(16)
 	let words = [a0, b0, c0, d0]
 	for w in words {
-		out.Push((w & 0xFF as U32) as U8)
-		out.Push((w >> 8 & 0xFF as U32) as U8)
-		out.Push((w >> 16 & 0xFF as U32) as U8)
-		out.Push((w >> 24 & 0xFF as U32) as U8)
+		out.Push((w & (0xFF as U32)) as U8)
+		out.Push(((w >> 8) & (0xFF as U32)) as U8)
+		out.Push(((w >> 16) & (0xFF as U32)) as U8)
+		out.Push(((w >> 24) & (0xFF as U32)) as U8)
 	}
 	out
 }
@@ -186,21 +207,27 @@ pub fun ComputeMd5Password(user: String, password: String, salt: List[U8]) -> St
 	.Ok("md5" + BytesToHex(Md5Bytes(buf)))
 }
 
-// --- SHA-256 & RFC 2104 HMAC-SHA-256 (delegated to lin-community/hmac) ---
+// --- SHA-256 & RFC 2104 HMAC-SHA-256 (delegated to std.crypto) ---
 
-/// Computes the 32-byte FIPS 180-4 SHA-256 digest of raw bytes via `hmac.Sha256Bytes`.
+fun Digest32ToList(d: Array[U8, 32]) -> List[U8] {
+	let out = List[U8].WithCapacity(32)
+	out.AppendSlice(d.AsSlice())
+	out
+}
+
+/// Computes the 32-byte FIPS 180-4 SHA-256 digest of raw bytes via `std.crypto.Sha256`.
 pub fun Sha256OfBytes(data: List[U8]) -> List[U8] {
-	hmac.Sha256Bytes(data)
+	Digest32ToList(crypto.Sha256(data.AsSlice()))
 }
 
 /// Computes the 32-byte RFC 2104 HMAC-SHA-256 of `msg` using raw `key` bytes.
 pub fun HmacSha256Bytes(key: List[U8], msg: List[U8]) -> List[U8] {
-	hmac.HmacSha256Bytes(key, msg)
+	Digest32ToList(crypto.HmacSha256(key.AsSlice(), msg.AsSlice()))
 }
 
 /// Computes the 64-character lowercase hex HMAC-SHA-256 digest.
 pub fun HmacSha256Hex(key: List[U8], msg: List[U8]) -> String {
-	hmac.BytesToHex(hmac.HmacSha256Bytes(key, msg))
+	encoding.HexEncode(crypto.HmacSha256(key.AsSlice(), msg.AsSlice()).AsSlice())
 }
 
 /// Derives `dkLen` bytes via RFC 2898 PBKDF2-HMAC-SHA-256 (`iterations >= 1`).
@@ -211,26 +238,38 @@ pub fun Pbkdf2HmacSha256(password: List[U8], salt: List[U8], iterations: I64, dk
 	if dkLen < 0 {
 		return .Err(PgError.Client("postgres: PBKDF2 dkLen must be >= 0"))
 	}
-	let out: List[U8] = []
-	if dkLen == 0 { return .Ok(out) }
+	let out = List[U8].WithCapacity(dkLen)
+	if dkLen == 0 {
+		return .Ok(out)
+	}
+
+	let keySlice = password.AsSlice()
+	let saltLen = salt.Len()
+	let saltBlk = List[U8].WithCapacity(saltLen + 4)
+	if saltLen > 0 {
+		saltBlk.AppendSlice(salt.AsSlice())
+	}
+	saltBlk.Push(0u8)
+	saltBlk.Push(0u8)
+	saltBlk.Push(0u8)
+	saltBlk.Push(0u8)
 
 	let numBlocks = (dkLen + 31) / 32
 	var blk: I64 = 1
 	for blk <= numBlocks {
-		let saltBlk = CloneBytes(salt)
-		saltBlk.Push((blk >> 24 & 0xFF) as U8)
-		saltBlk.Push((blk >> 16 & 0xFF) as U8)
-		saltBlk.Push((blk >> 8 & 0xFF) as U8)
-		saltBlk.Push((blk & 0xFF) as U8)
+		saltBlk.Set(saltLen, ((blk >> 24) & 0xFF) as U8)
+		saltBlk.Set(saltLen + 1, ((blk >> 16) & 0xFF) as U8)
+		saltBlk.Set(saltLen + 2, ((blk >> 8) & 0xFF) as U8)
+		saltBlk.Set(saltLen + 3, (blk & 0xFF) as U8)
 
-		var u = HmacSha256Bytes(password, saltBlk)
-		let t = CloneBytes(u)
+		var u = crypto.HmacSha256(keySlice, saltBlk.AsSlice())
+		var t = u
 		var iter: I64 = 1
 		for iter < iterations {
-			u = HmacSha256Bytes(password, u)
+			u = crypto.HmacSha256(keySlice, u.AsSlice())
 			var j: I64 = 0
 			for j < 32 {
-				t.Set(j, t[j] ^ u[j])
+				t[j] = t[j] ^ u[j]
 				j += 1
 			}
 			iter += 1
@@ -270,14 +309,20 @@ pub const MAX_SCRAM_ITERATIONS: I64 = 1000000
 const MAX_I64_VALUE: I64 = 9223372036854775807
 
 fun ParsePositiveIntStrict(s: String) -> ?I64 {
-	if s.Len() == 0 { return .None }
+	if s.Len() == 0 {
+		return .None
+	}
 	var acc: I64 = 0
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		let d = (b - b'0') as I64
-		if acc > (MAX_I64_VALUE - d) / 10 { return .None }
+		if acc > (MAX_I64_VALUE - d) / 10 {
+			return .None
+		}
 		acc = acc * 10 + d
 		i += 1
 	}

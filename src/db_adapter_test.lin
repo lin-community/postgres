@@ -1,0 +1,108 @@
+//! Tests for `lin-community/postgres` `db.DbConn` / `OpenDatabase` / value conversions.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import db
+
+@Test
+fun TestPgValueAndResultConversions(t: ^testing.Test) {
+	match PgValueToDb(.Json(#"{"a":1}"#)).AsStr() {
+		.Ok(s) => t.Equal(s, #"{"a":1}"#, "PgValue.Json -> Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match PgValueToDb(.Timestamp("2026-12-23T12:00:00Z")).AsStr() {
+		.Ok(s) => t.Equal(s, "2026-12-23T12:00:00Z", "PgValue.Timestamp -> Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match PgValueToDb(.Numeric("12345.6789")).AsStr() {
+		.Ok(s) => t.Equal(s, "12345.6789", "PgValue.Numeric -> Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match PgValueToDb(.Uuid("550e8400-e29b-41d4-a716-446655440000")).AsStr() {
+		.Ok(s) => t.Equal(s, "550e8400-e29b-41d4-a716-446655440000", "PgValue.Uuid -> Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let arrVal = PgValue.Array([.Int(1), .Null, .Bool(true), .Text(#"a"b\c\#n"#), .Array([.Int(2), .Bool(false)])])
+	match PgValueToDb(arrVal).AsStr() {
+		.Ok(s) => t.Equal(s, #"[1,null,true,"a\"b\\c\n",[2,false]]"#, "PgValue.Array -> deterministic JSON")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let col = ColumnInfo{
+		name: "payload"
+		tableOid: 0i32
+		columnAttrNum: 1i16
+		typeOid: OID_JSONB
+		typeSize: -1i16
+		typeModifier: -1i32
+		formatCode: FORMAT_TEXT
+	}
+	let rawBytes: List[U8] = [b'{', b'"', b'k', b'"', b':', b'1', b'}']
+	let pgRow = PgRow.New([col], [.Some(rawBytes)])
+	let pgRes = QueryResult{
+		columns: [col]
+		rows: [pgRow]
+		commandTag: "SELECT 1"
+		rowsAffected: 1
+	}
+	match ConvertPgResult(pgRes, db.DbLimits.Default()) {
+		.Ok(qr) => {
+			t.Equal(qr.columns[0].typeName, "jsonb", "pg typeName jsonb")
+			match qr.rows[0].GetStr("payload") {
+				.Ok(s) => t.Equal(s, #"{"k":1}"#, "converted pg jsonb row")
+				.Err(e) => t.Fail(e.ToString())
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let uniq = MapPgError(PgError.Server("ERROR", "23505", "duplicate key", "", ""))
+	t.Equal(uniq.kind, db.DbErrorKind.Constraint, "23505 -> Constraint")
+	t.Equal(uniq.code, "23505", "SQLSTATE preserved")
+	let auth = MapPgError(PgError.Server("ERROR", "28P01", "bad password", "", ""))
+	t.Equal(auth.kind, db.DbErrorKind.Auth, "28P01 -> Auth")
+	let conn = MapPgError(PgError.Server("FATAL", "08006", "connection failure", "", ""))
+	t.Equal(conn.kind, db.DbErrorKind.Connect, "08006 -> Connect")
+	let tout = MapPgError(PgError.Server("ERROR", "57014", "statement timeout", "", ""))
+	t.Equal(tout.kind, db.DbErrorKind.Timeout, "57014 -> Timeout")
+}
+
+@Test
+fun TestOpenDatabaseConfigValidation(t: ^testing.Test) {
+	match OpenDatabase("http://bad", 4, 2) {
+		.Ok(_) => t.Fail("expected invalid pg URL error")
+		.Err(e) => t.Equal(e.kind, db.DbErrorKind.InvalidConfig, "invalid pg URL -> InvalidConfig")
+	}
+	match OpenDatabase("postgres://u:p@127.0.0.1:5432/app", -1, 2) {
+		.Ok(_) => t.Fail("expected negative maxConns error")
+		.Err(e) => t.Equal(e.kind, db.DbErrorKind.InvalidConfig, "negative maxConns -> InvalidConfig")
+	}
+	match OpenDatabase("postgres://u:p@127.0.0.1:5432/app", 4, -2) {
+		.Ok(_) => t.Fail("expected negative maxIdle error")
+		.Err(e) => t.Equal(e.kind, db.DbErrorKind.InvalidConfig, "negative maxIdle -> InvalidConfig")
+	}
+	match OpenDatabaseWithLimits(
+		"postgres://u:p@127.0.0.1:5432/app",
+		4,
+		2,
+		db.DbLimits{ maxRows: 0; maxParams: 10; maxSqlBytes: 1024 },
+	) {
+		.Ok(_) => t.Fail("expected invalid DbLimits error")
+		.Err(e) => t.Equal(e.kind, db.DbErrorKind.InvalidConfig, "invalid DbLimits -> InvalidConfig")
+	}
+	match OpenDatabase("postgres://u:p@127.0.0.1:5432/app", 4, 2) {
+		.Ok(handle) => {
+			t.Equal(handle.Dialect().Name(), "postgres", "postgres dialect")
+			t.Equal(handle.DriverName(), "postgres", "postgres driver name")
+		}
+		.Err(e) => t.Fail("valid pg URL failed: " + e.ToString())
+	}
+	if let .Ok(cfg) = ParseConnUrl("postgres://u:p@127.0.0.1:5432/app") {
+		let pool = PgPool.NewWithIdle(cfg, 4, 2)
+		let wrapped = WrapPool(pool, db.DbLimits.Default())
+		t.Equal(wrapped.Dialect().Name(), "postgres", "wrapped pg pool dialect")
+	} else {
+		t.Fail("ParseConnUrl should parse valid URL")
+	}
+}

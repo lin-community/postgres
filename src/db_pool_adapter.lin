@@ -1,0 +1,214 @@
+//! Networked `PgPool` adapter implementing `db.DbConn`, `WrapPool`, and `OpenDatabase`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import db
+
+/// Creates an unlocked capacity-1 `Channel[Bool]` binary semaphore for per-connection locking.
+fun NewDbConnLock() -> Channel[Bool] {
+	let ch = Channel[Bool].New(1)
+	_ = ch <- true
+	ch
+}
+
+fun AcquireDbConnLock(ch: Channel[Bool]) {
+	_ = <-ch
+}
+
+fun ReleaseDbConnLock(ch: Channel[Bool]) {
+	_ = ch <- true
+}
+
+struct PgConnState {
+	conn: ?PgConn
+	closed: Bool
+}
+
+/// Pooled PostgreSQL connection wrapper implementing `db.DbConn`.
+pub struct PgPoolConn {
+	pool: ^PgPool
+	state: ^PgConnState
+	lock: Channel[Bool]
+	limits: db.DbLimits
+}
+
+def PgPoolConn: db.DbConn {
+	pub fun QueryParams(self, sql: String, params: List[db.DbValue]) -> db.QueryResult ! db.DbError {
+		try db.CheckSqlAndParams(sql, params.Len(), self.limits)
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		defer {
+			ReleaseDbConnLock(lock)
+		}
+		let st = self.state
+		if (*st).closed {
+			return .Err(db.DbError.ConnClosed("postgres: db connection is closed"))
+		}
+		var conn = match (*st).conn {
+			.Some(c) => c
+			.None => return .Err(db.DbError.ConnClosed("postgres: db connection is closed"))
+		}
+		let pParams = ConvertPgParams(params)
+		let res = conn.QueryParams(sql, pParams)
+		(*st).conn = .Some(conn)
+		match res {
+			.Ok(qr) => ConvertPgResult(qr, self.limits)
+			.Err(e) => .Err(MapPgError(e))
+		}
+	}
+
+	pub fun ExecParams(self, sql: String, params: List[db.DbValue]) -> db.ExecResult ! db.DbError {
+		try db.CheckSqlAndParams(sql, params.Len(), self.limits)
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		defer {
+			ReleaseDbConnLock(lock)
+		}
+		let st = self.state
+		if (*st).closed {
+			return .Err(db.DbError.ConnClosed("postgres: db connection is closed"))
+		}
+		var conn = match (*st).conn {
+			.Some(c) => c
+			.None => return .Err(db.DbError.ConnClosed("postgres: db connection is closed"))
+		}
+		let pParams = ConvertPgParams(params)
+		let res = conn.ExecParams(sql, pParams)
+		(*st).conn = .Some(conn)
+		match res {
+			.Ok(qr) => .Ok(ConvertPgExecResult(qr))
+			.Err(e) => .Err(MapPgError(e))
+		}
+	}
+
+	pub fun Begin(self) -> Unit ! db.DbError {
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		defer {
+			ReleaseDbConnLock(lock)
+		}
+		let st = self.state
+		if (*st).closed {
+			return .Err(db.DbError.ConnClosed("postgres: db connection is closed"))
+		}
+		var conn = match (*st).conn {
+			.Some(c) => c
+			.None => return .Err(db.DbError.ConnClosed("postgres: db connection is closed"))
+		}
+		let res = conn.Begin()
+		(*st).conn = .Some(conn)
+		match res {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapPgError(e))
+		}
+	}
+
+	pub fun Commit(self) -> Unit ! db.DbError {
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		defer {
+			ReleaseDbConnLock(lock)
+		}
+		let st = self.state
+		if (*st).closed {
+			return .Err(db.DbError.ConnClosed("postgres: db connection is closed"))
+		}
+		var conn = match (*st).conn {
+			.Some(c) => c
+			.None => return .Err(db.DbError.ConnClosed("postgres: db connection is closed"))
+		}
+		let res = conn.Commit()
+		(*st).conn = .Some(conn)
+		match res {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapPgError(e))
+		}
+	}
+
+	pub fun Rollback(self) -> Unit ! db.DbError {
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		defer {
+			ReleaseDbConnLock(lock)
+		}
+		let st = self.state
+		if (*st).closed {
+			return .Err(db.DbError.ConnClosed("postgres: db connection is closed"))
+		}
+		var conn = match (*st).conn {
+			.Some(c) => c
+			.None => return .Err(db.DbError.ConnClosed("postgres: db connection is closed"))
+		}
+		let res = conn.Rollback()
+		(*st).conn = .Some(conn)
+		match res {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapPgError(e))
+		}
+	}
+
+	pub fun Close(self) {
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		let st = self.state
+		if (*st).closed {
+			ReleaseDbConnLock(lock)
+			return
+		}
+		(*st).closed = true
+		let maybeConn = (*st).conn
+		(*st).conn = .None
+		ReleaseDbConnLock(lock)
+		match maybeConn {
+			.Some(c) => {
+				var pool = *self.pool
+				pool.Release(c)
+			}
+			.None => {}
+		}
+	}
+}
+
+/// Wraps an existing `PgPool` into a unified `db.Database` handle with explicit `limits`.
+pub fun WrapPool(pool: PgPool, limits: db.DbLimits) -> db.Database {
+	let boxedPool = box pool
+	let acquireFn: () -> dyn db.DbConn ! db.DbError = () => {
+		var p = *boxedPool
+		let conn = match p.Acquire() {
+			.Ok(c) => c
+			.Err(e) => return .Err(MapPgError(e))
+		}
+		let st = box PgConnState{ conn: .Some(conn); closed: false }
+		.Ok(PgPoolConn{
+			pool: boxedPool
+			state: st
+			lock: NewDbConnLock()
+			limits: limits
+		})
+	}
+	db.Database.FromDriver(.Postgres, "postgres", acquireFn, limits)
+}
+
+/// Opens a PostgreSQL-backed `db.Database` using `PgPool.NewWithIdle` and explicit `limits`.
+pub fun OpenDatabaseWithLimits(
+	url: String,
+	maxConns: I64,
+	maxIdle: I64,
+	limits: db.DbLimits,
+) -> db.Database ! db.DbError {
+	if maxConns < 0 || maxIdle < 0 {
+		return .Err(db.DbError.InvalidConfig("postgres: maxConns and maxIdle must be non-negative"))
+	}
+	try limits.Validate()
+	let cfg = match ParseConnUrl(url) {
+		.Ok(c) => c
+		.Err(e) => return .Err(db.DbError.InvalidConfig(e.ToString()))
+	}
+	let pool = PgPool.NewWithIdle(cfg, maxConns, maxIdle)
+	.Ok(WrapPool(pool, limits))
+}
+
+/// Opens a PostgreSQL-backed `db.Database` using `PgPool.NewWithIdle` and default `db.DbLimits`.
+pub fun OpenDatabase(url: String, maxConns: I64, maxIdle: I64) -> db.Database ! db.DbError {
+	OpenDatabaseWithLimits(url, maxConns, maxIdle, db.DbLimits.Default())
+}

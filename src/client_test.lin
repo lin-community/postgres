@@ -13,7 +13,9 @@ fun MockReadExactTr(var stream: Transport, buf: List[U8], need: I64) -> Bool {
 	for buf.Len() < need {
 		match stream.ReadInto(buf, 4096) {
 			.Ok(got) => {
-				if got == 0 { return false }
+				if got == 0 {
+					return false
+				}
 			}
 			.Err(_) => return false
 		}
@@ -38,10 +40,16 @@ fun MockConsume(buf: List[U8], count: I64) -> List[U8] {
 }
 
 fun MockReadStartupTr(var stream: Transport, buf: List[U8]) -> Bool {
-	if !MockReadExactTr(var stream, buf, 4) { return false }
+	if !MockReadExactTr(var stream, buf, 4) {
+		return false
+	}
 	let totalLen = ReadI32BE(buf, 0) as I64
-	if totalLen < 8 { return false }
-	if !MockReadExactTr(var stream, buf, totalLen) { return false }
+	if totalLen < 8 {
+		return false
+	}
+	if !MockReadExactTr(var stream, buf, totalLen) {
+		return false
+	}
 	let proto = ReadI32BE(buf, 4)
 	_ = MockConsume(buf, totalLen)
 	proto == PG_PROTOCOL_V3
@@ -53,12 +61,18 @@ fun MockReadStartup(var stream: net.TcpStream, buf: List[U8]) -> Bool {
 }
 
 fun MockReadFrontendMsgTr(var stream: Transport, buf: List[U8]) -> ?struct(U8, List[U8]) {
-	if !MockReadExactTr(var stream, buf, 5) { return .None }
+	if !MockReadExactTr(var stream, buf, 5) {
+		return .None
+	}
 	let tag = buf[0]
 	let msgLen = ReadI32BE(buf, 1) as I64
-	if msgLen < 4 { return .None }
+	if msgLen < 4 {
+		return .None
+	}
 	let total = 1 + msgLen
-	if !MockReadExactTr(var stream, buf, total) { return .None }
+	if !MockReadExactTr(var stream, buf, total) {
+		return .None
+	}
 	let payload = SliceByteList(buf, 5, total)
 	_ = MockConsume(buf, total)
 	.Some(.(tag, payload))
@@ -115,7 +129,9 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 		stream.Close()
 	}
 	let buf: List[U8] = []
-	if !MockReadStartupTr(var stream, buf) { return }
+	if !MockReadStartupTr(var stream, buf) {
+		return
+	}
 
 	if authMode == "trust" {
 		let out: List[U8] = []
@@ -125,13 +141,18 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 		MockSendTr(var stream, MakeAuthCleartextFrame())
 		match MockReadFrontendMsgTr(var stream, buf) {
 			.Some(msg) => {
-				if msg.0 != b'p' { return }
+				if msg.0 != b'p' {
+					return
+				}
 				let gotPw = match ReadCStringAt(msg.1, 0, msg.1.Len()) {
 					.Ok(p) => p.0
 					.Err(_) => ""
 				}
 				if gotPw != expectedPass {
-					MockSendTr(var stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "password authentication failed", "", ""))
+					MockSendTr(
+						var stream,
+						MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "password authentication failed", "", ""),
+					)
 					return
 				}
 				MockSendTr(var stream, MakeAuthOkFrame())
@@ -143,7 +164,9 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 		MockSendTr(var stream, MakeAuthMd5Frame(salt))
 		match MockReadFrontendMsgTr(var stream, buf) {
 			.Some(msg) => {
-				if msg.0 != b'p' { return }
+				if msg.0 != b'p' {
+					return
+				}
 				let gotPw = match ReadCStringAt(msg.1, 0, msg.1.Len()) {
 					.Ok(p) => p.0
 					.Err(_) => ""
@@ -153,7 +176,10 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 					.Err(_) => ""
 				}
 				if gotPw != want {
-					MockSendTr(var stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "md5 authentication failed", "", ""))
+					MockSendTr(
+						var stream,
+						MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "md5 authentication failed", "", ""),
+					)
 					return
 				}
 				MockSendTr(var stream, MakeAuthOkFrame())
@@ -166,15 +192,21 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 			.Some(m) => m
 			.None => return
 		}
-		if initMsg.0 != b'p' { return }
+		if initMsg.0 != b'p' {
+			return
+		}
 		let mechPair = match ReadCStringAt(initMsg.1, 0, initMsg.1.Len()) {
 			.Ok(p) => p
 			.Err(_) => return
 		}
-		if mechPair.0 != "SCRAM-SHA-256" { return }
+		if mechPair.0 != "SCRAM-SHA-256" {
+			return
+		}
 		let respLen = ReadI32BE(initMsg.1, mechPair.1) as I64
 		let clientFirst = BytesToString(SliceByteList(initMsg.1, mechPair.1 + 4, mechPair.1 + 4 + respLen))
-		if !clientFirst.StartsWith("n,,") { return }
+		if !clientFirst.StartsWith("n,,") {
+			return
+		}
 		let clientFirstBare = clientFirst.Slice(3, clientFirst.Len())
 		let rIdx = match clientFirstBare.IndexOf("r=") {
 			.Some(idx) => idx
@@ -182,7 +214,10 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 		}
 		let clientNonce = clientFirstBare.Slice(rIdx + 2, clientFirstBare.Len())
 		let serverNonce = clientNonce + "SERVERNONCE42"
-		let salt: List[U8] = [0x53 as U8, 0x41 as U8, 0x4c as U8, 0x54 as U8, 0x31 as U8, 0x32 as U8, 0x33 as U8, 0x34 as U8]
+		let salt: List[U8] = [
+			0x53 as U8, 0x41 as U8, 0x4c as U8, 0x54 as U8, 0x31 as U8, 0x32 as U8, 0x33 as U8,
+			0x34 as U8,
+		]
 		let saltB64 = Base64EncodeBytes(salt)
 		let iters: I64 = 16
 		let serverFirst = "r=" + serverNonce + ",s=" + saltB64 + ",i=" + iters.ToString()
@@ -193,7 +228,9 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 			.None => return
 		}
 
-		if finalMsg.0 != b'p' { return }
+		if finalMsg.0 != b'p' {
+			return
+		}
 		let clientFinal = BytesToString(finalMsg.1)
 		let pIdx = match clientFinal.IndexOf(",p=") {
 			.Some(idx) => idx
@@ -222,7 +259,10 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 			xi += 1
 		}
 		if !ConstantTimeEqual(gotProof, expectedProof) {
-			MockSendTr(var stream, MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "SCRAM authentication failed", "", ""))
+			MockSendTr(
+				var stream,
+				MakeErrorOrNoticeFrame(b'E', "FATAL", "28P01", "SCRAM authentication failed", "", ""),
+			)
 			return
 		}
 		let serverKey = HmacSha256Bytes(salted, StringToBytes("Server Key"))
@@ -246,7 +286,9 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 		}
 		let tag = msg.0
 		let payload = msg.1
-		if tag == b'X' { break }
+		if tag == b'X' {
+			break
+		}
 		if tag == b'Q' {
 			let sql = match ReadCStringAt(payload, 0, payload.Len()) {
 				.Ok(p) => p.0
@@ -266,29 +308,40 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 				if txState == b'T' {
 					txState = b'E'
 				}
-				PushBytes(out, MakeErrorOrNoticeFrame(b'E', "ERROR", "23505", "duplicate key value violates unique constraint", "Key (id)=(1) already exists.", ""))
+				PushBytes(out, MakeErrorOrNoticeFrame(
+					b'E',
+					"ERROR",
+					"23505",
+					"duplicate key value violates unique constraint",
+					"Key (id)=(1) already exists.",
+					"",
+				))
 			} else if sql == "SELECT 1" {
-				PushBytes(out, MakeRowDescriptionFrame([ColumnInfo{
-					name: "?column?"
-					tableOid: 0 as I32
-					columnAttrNum: 0 as I16
-					typeOid: OID_INT4
-					typeSize: 4 as I16
-					typeModifier: -1 as I32
-					formatCode: FORMAT_TEXT
-				}]))
+				PushBytes(out, MakeRowDescriptionFrame([
+					ColumnInfo{
+						name: "?column?"
+						tableOid: 0 as I32
+						columnAttrNum: 0 as I16
+						typeOid: OID_INT4
+						typeSize: 4 as I16
+						typeModifier: -1 as I32
+						formatCode: FORMAT_TEXT
+					},
+				]))
 				PushBytes(out, MakeDataRowFrame([.Some(StringToBytes("1"))]))
 				PushBytes(out, MakeCommandCompleteFrame("SELECT 1"))
 			} else if sql == "LARGE_COMPACT_RESULT" {
-				PushBytes(out, MakeRowDescriptionFrame([ColumnInfo{
-					name: "payload"
-					tableOid: 0 as I32
-					columnAttrNum: 1 as I16
-					typeOid: OID_TEXT
-					typeSize: -1 as I16
-					typeModifier: -1 as I32
-					formatCode: FORMAT_TEXT
-				}]))
+				PushBytes(out, MakeRowDescriptionFrame([
+					ColumnInfo{
+						name: "payload"
+						tableOid: 0 as I32
+						columnAttrNum: 1 as I16
+						typeOid: OID_TEXT
+						typeSize: -1 as I16
+						typeModifier: -1 as I32
+						formatCode: FORMAT_TEXT
+					},
+				]))
 				PushBytes(out, MakeDataRowFrame([.Some(MakeTestPatternBytes(200000))]))
 				PushBytes(out, MakeDataRowFrame([.Some(StringToBytes("tail-row"))]))
 				PushBytes(out, MakeCommandCompleteFrame("SELECT 2"))
@@ -301,44 +354,50 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 					}
 					ni += 1
 				}
-				PushBytes(out, MakeRowDescriptionFrame([ColumnInfo{
-					name: "val"
-					tableOid: 0 as I32
-					columnAttrNum: 1 as I16
-					typeOid: OID_TEXT
-					typeSize: -1 as I16
-					typeModifier: -1 as I32
-					formatCode: FORMAT_TEXT
-				}]))
+				PushBytes(out, MakeRowDescriptionFrame([
+					ColumnInfo{
+						name: "val"
+						tableOid: 0 as I32
+						columnAttrNum: 1 as I16
+						typeOid: OID_TEXT
+						typeSize: -1 as I16
+						typeModifier: -1 as I32
+						formatCode: FORMAT_TEXT
+					},
+				]))
 				PushBytes(out, MakeDataRowFrame([.Some(StringToBytes("row-a"))]))
 				PushBytes(out, MakeDataRowFrame([.Some(StringToBytes("row-b"))]))
 				PushBytes(out, MakeCommandCompleteFrame("SELECT 2"))
 			} else {
-				PushBytes(out, MakeRowDescriptionFrame([ColumnInfo{
-					name: "id"
-					tableOid: 0 as I32
-					columnAttrNum: 1 as I16
-					typeOid: OID_INT8
-					typeSize: 8 as I16
-					typeModifier: -1 as I32
-					formatCode: FORMAT_TEXT
-				}, ColumnInfo{
-					name: "name"
-					tableOid: 0 as I32
-					columnAttrNum: 2 as I16
-					typeOid: OID_TEXT
-					typeSize: -1 as I16
-					typeModifier: -1 as I32
-					formatCode: FORMAT_TEXT
-				}, ColumnInfo{
-					name: "opt"
-					tableOid: 0 as I32
-					columnAttrNum: 3 as I16
-					typeOid: OID_TEXT
-					typeSize: -1 as I16
-					typeModifier: -1 as I32
-					formatCode: FORMAT_TEXT
-				}]))
+				PushBytes(out, MakeRowDescriptionFrame([
+					ColumnInfo{
+						name: "id"
+						tableOid: 0 as I32
+						columnAttrNum: 1 as I16
+						typeOid: OID_INT8
+						typeSize: 8 as I16
+						typeModifier: -1 as I32
+						formatCode: FORMAT_TEXT
+					},
+					ColumnInfo{
+						name: "name"
+						tableOid: 0 as I32
+						columnAttrNum: 2 as I16
+						typeOid: OID_TEXT
+						typeSize: -1 as I16
+						typeModifier: -1 as I32
+						formatCode: FORMAT_TEXT
+					},
+					ColumnInfo{
+						name: "opt"
+						tableOid: 0 as I32
+						columnAttrNum: 3 as I16
+						typeOid: OID_TEXT
+						typeSize: -1 as I16
+						typeModifier: -1 as I32
+						formatCode: FORMAT_TEXT
+					},
+				]))
 				PushBytes(out, MakeDataRowFrame([.Some(StringToBytes("101")), .Some(StringToBytes("lin-pg")), .None]))
 				PushBytes(out, MakeCommandCompleteFrame("SELECT 1"))
 			}
@@ -374,15 +433,17 @@ fun MockServeTransport(var stream: Transport, authMode: String, expectedUser: St
 			if payload.Len() > 0 && payload[0] == b'S' {
 				PushBytes(pendingReply, MakeParamDescFrame([OID_TEXT]))
 			}
-			PushBytes(pendingReply, MakeRowDescriptionFrame([ColumnInfo{
-				name: "echo"
-				tableOid: 0 as I32
-				columnAttrNum: 1 as I16
-				typeOid: OID_TEXT
-				typeSize: -1 as I16
-				typeModifier: -1 as I32
-				formatCode: FORMAT_TEXT
-			}]))
+			PushBytes(pendingReply, MakeRowDescriptionFrame([
+				ColumnInfo{
+					name: "echo"
+					tableOid: 0 as I32
+					columnAttrNum: 1 as I16
+					typeOid: OID_TEXT
+					typeSize: -1 as I16
+					typeModifier: -1 as I32
+					formatCode: FORMAT_TEXT
+				},
+			]))
 		} else if tag == b'E' {
 			PushBytes(pendingReply, MakeDataRowFrame([.Some(StringToBytes(lastBoundParam))]))
 			PushBytes(pendingReply, MakeCommandCompleteFrame("SELECT 1"))
@@ -408,7 +469,7 @@ fun TestLoopbackAuthModesAndWireProtocol(t: ^testing.Test) {
 	var mi: I64 = 0
 	for mi < modes.Len() {
 		let mode = modes[mi]
-		var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 			.Ok(l) => l
 			.Err(e) => {
 				t.Fail("listener failed: " + e.ToString())
@@ -622,7 +683,7 @@ fun TestLoopbackLargeResultNotificationPipelineCompaction(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackPgPoolLifecycle(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("listener failed: " + e.ToString())
@@ -662,7 +723,7 @@ fun TestLoopbackPgPoolLifecycle(t: ^testing.Test) {
 	t.Equal(pool.ActiveCount(), 0)
 
 	// Acquire 2 connections (reaching maxConns=2).
-	var c1 = match pool.Acquire() {
+	let c1 = match pool.Acquire() {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("Acquire 1 failed: " + e.ToString())
@@ -995,7 +1056,9 @@ fun MockReadSslRequest(var tcp: net.TcpStream) -> Bool {
 	for req.Len() < 8 {
 		match tcp.Read(req, 8 - req.Len()) {
 			.Ok(n) => {
-				if n == 0 { return false }
+				if n == 0 {
+					return false
+				}
 			}
 			.Err(_) => return false
 		}
@@ -1005,7 +1068,9 @@ fun MockReadSslRequest(var tcp: net.TcpStream) -> Bool {
 
 fun MockAcceptTls(tcp: net.TcpStream, srvCfg: tls.TlsServerConfig) -> ?tls.TlsStream {
 	var st = tcp
-	if !MockReadSslRequest(var st) { return .None }
+	if !MockReadSslRequest(var st) {
+		return .None
+	}
 	let okByte: List[U8] = [b'S' as U8]
 	match io.WriteAll(var st, okByte.AsSlice()) {
 		.Ok(_) => {}
@@ -1019,7 +1084,7 @@ fun MockAcceptTls(tcp: net.TcpStream, srvCfg: tls.TlsServerConfig) -> ?tls.TlsSt
 
 @Test
 fun TestLoopbackTlsEd25519HandshakeQueryAndErrors(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("SelfSignedEd25519 failed: " + e)
@@ -1125,7 +1190,7 @@ fun TestLoopbackTlsEd25519HandshakeQueryAndErrors(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackTlsRejectsUntrustedCertificate(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("SelfSignedEd25519 failed: " + e)
@@ -1161,7 +1226,10 @@ fun TestLoopbackTlsRejectsUntrustedCertificate(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected untrusted TLS certificate to be rejected")
 		.Err(e) => {
 			let msg = e.ToString()
-			t.Assert(msg.Contains("TLS handshake failed") || msg.Contains("certificate") || msg.Contains("x509"), "expected TLS verification failure, got: " + msg)
+			t.Assert(
+				msg.Contains("TLS handshake failed") || msg.Contains("certificate") || msg.Contains("x509"),
+				"expected TLS verification failure, got: " + msg,
+			)
 		}
 	}
 	let sawReject = srvTask.Join()
@@ -1170,7 +1238,7 @@ fun TestLoopbackTlsRejectsUntrustedCertificate(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackTlsRejectsHostnameMismatch(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("SelfSignedEd25519 failed: " + e)
@@ -1208,7 +1276,10 @@ fun TestLoopbackTlsRejectsHostnameMismatch(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected hostname mismatch to be rejected")
 		.Err(e) => {
 			let msg = e.ToString()
-			t.Assert(msg.Contains("hostname") || msg.Contains("x509") || msg.Contains("TLS handshake failed"), "expected hostname verification failure, got: " + msg)
+			t.Assert(
+				msg.Contains("hostname") || msg.Contains("x509") || msg.Contains("TLS handshake failed"),
+				"expected hostname verification failure, got: " + msg,
+			)
 		}
 	}
 	_ = srvTask.Join()
@@ -1279,7 +1350,9 @@ fun TestPgConfigLegacyStructLiteralAndTlsDefaults(t: ^testing.Test) {
 	}
 	t.Equal(legacy.rootCaPem, "")
 	t.Equal(legacy.serverName, "")
-	let tlsCfg = legacy.WithSslMode("verify-full").WithRootCaPem("PEM-DATA").WithServerName("db.internal")
+	let tlsCfg = legacy.WithSslMode("verify-full")
+		.WithRootCaPem("PEM-DATA")
+		.WithServerName("db.internal")
 	t.Equal(tlsCfg.sslMode, "verify-full")
 	t.Equal(tlsCfg.rootCaPem, "PEM-DATA")
 	t.Equal(tlsCfg.serverName, "db.internal")
@@ -1365,7 +1438,10 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 	}
 
 	// 1. Create a temporary table covering all supported SQL data types.
-	let createSql = "CREATE TEMPORARY TABLE lin_pg_test_items (" + "id BIGSERIAL PRIMARY KEY, " + "code TEXT UNIQUE NOT NULL, " + "active BOOL NOT NULL, " + "qty BIGINT NOT NULL, " + "price DOUBLE PRECISION NOT NULL, " + "payload BYTEA NOT NULL, " + "meta JSONB NOT NULL, " + "note TEXT)"
+	let createSql = "CREATE TEMPORARY TABLE lin_pg_test_items (" + "id BIGSERIAL PRIMARY KEY, " +
+		"code TEXT UNIQUE NOT NULL, " + "active BOOL NOT NULL, " + "qty BIGINT NOT NULL, " +
+		"price DOUBLE PRECISION NOT NULL, " + "payload BYTEA NOT NULL, " + "meta JSONB NOT NULL, " +
+		"note TEXT)"
 	if let .Err(e) = conn.Exec(createSql) {
 		t.Fail("CREATE TABLE failed: " + e.ToString())
 		return
@@ -1374,7 +1450,15 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 	// 2. Parameterized Extended INSERT with NULL, BOOL, INT, FLOAT, TEXT, BYTEA, JSONB.
 	let binData: List[U8] = [0x00 as U8, 0x01 as U8, 0x7f as U8, 0x80 as U8, 0xfe as U8, 0xff as U8]
 	let insSql = "INSERT INTO lin_pg_test_items (code, active, qty, price, payload, meta, note) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id"
-	let insParams: List[PgValue] = [PgValue.Text("item-1"), PgValue.Bool(true), PgValue.Int(9001), PgValue.Float(19.75), PgValue.Bytes(binData), PgValue.Json("{\"lang\":\"lin\",\"v\":1}"), PgValue.Null]
+	let insParams: List[PgValue] = [
+		PgValue.Text("item-1"),
+		PgValue.Bool(true),
+		PgValue.Int(9001),
+		PgValue.Float(19.75),
+		PgValue.Bytes(binData),
+		PgValue.Json(#"{"lang":"lin","v":1}"#),
+		PgValue.Null,
+	]
 	let insertedId = match conn.QueryParams(insSql, insParams) {
 		.Ok(res) => {
 			t.Equal(res.rows.Len(), 1)
@@ -1395,7 +1479,10 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 	t.Assert(insertedId > 0, "insertedId must be positive")
 
 	// 3. Parameterized SELECT verifying every typed PgRow getter & PgValue decoding.
-	match conn.QueryParams("SELECT id, code, active, qty, price, payload, meta, note FROM lin_pg_test_items WHERE id = $1", [PgValue.Int(insertedId)]) {
+	match conn.QueryParams(
+		"SELECT id, code, active, qty, price, payload, meta, note FROM lin_pg_test_items WHERE id = $1",
+		[PgValue.Int(insertedId)],
+	) {
 		.Ok(res) => {
 			t.Equal(res.rows.Len(), 1)
 			let row = res.rows[0]
@@ -1424,7 +1511,7 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetValueByName("meta") {
-				.Ok(.Json(j)) => t.Assert(j.Contains("\"lin\""), "JSONB content mismatch: " + j)
+				.Ok(.Json(j)) => t.Assert(j.Contains(#""lin""#), "JSONB content mismatch: " + j)
 				_ => t.Fail("expected PgValue.Json for meta column")
 			}
 			t.Assert(row.IsNullByName("note"), "note must be NULL")
@@ -1433,7 +1520,10 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 	}
 
 	// 4. UPDATE and DELETE with rowsAffected checks.
-	match conn.ExecParams("UPDATE lin_pg_test_items SET qty = $1, note = $2 WHERE id = $3", [PgValue.Int(9002), PgValue.Text("updated"), PgValue.Int(insertedId)]) {
+	match conn.ExecParams(
+		"UPDATE lin_pg_test_items SET qty = $1, note = $2 WHERE id = $3",
+		[PgValue.Int(9002), PgValue.Text("updated"), PgValue.Int(insertedId)],
+	) {
 		.Ok(res) => t.Equal(res.rowsAffected, 1)
 		.Err(e) => t.Fail("UPDATE failed: " + e.ToString())
 	}
@@ -1454,7 +1544,18 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 		t.Fail("Begin failed: " + e.ToString())
 	}
 	t.Assert(conn.TxStatus() == .InTx, "expected TxStatus.InTx")
-	if let .Err(e) = conn.ExecParams("INSERT INTO lin_pg_test_items (code, active, qty, price, payload, meta, note) VALUES ($1, $2, $3, $4, $5, $6, $7)", [PgValue.Text("tx-rollback"), PgValue.Bool(false), PgValue.Int(1), PgValue.Float(1.5), PgValue.Bytes([]), PgValue.Json("{}"), PgValue.Text("temp")]) {
+	if let .Err(e) = conn.ExecParams(
+		"INSERT INTO lin_pg_test_items (code, active, qty, price, payload, meta, note) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+		[
+			PgValue.Text("tx-rollback"),
+			PgValue.Bool(false),
+			PgValue.Int(1),
+			PgValue.Float(1.5),
+			PgValue.Bytes([]),
+			PgValue.Json("{}"),
+			PgValue.Text("temp"),
+		],
+	) {
 		t.Fail("tx insert failed: " + e.ToString())
 	}
 	if let .Err(e) = conn.Rollback() {
@@ -1476,7 +1577,13 @@ fun TestLivePostgresIntegration(t: ^testing.Test) {
 	if let .Err(e) = conn.Begin() {
 		t.Fail("Begin 2 failed: " + e.ToString())
 	}
-	if let .Err(e) = conn.ExecParams("INSERT INTO lin_pg_test_items (code, active, qty, price, payload, meta, note) VALUES ($1, $2, $3, $4, $5, $6, $7)", [PgValue.Text("tx-commit"), PgValue.Bool(true), PgValue.Int(77), PgValue.Float(2.5), PgValue.Bytes([0x42 as U8]), PgValue.Json("[1,2,3]"), PgValue.Text("committed")]) {
+	if let .Err(e) = conn.ExecParams(
+		"INSERT INTO lin_pg_test_items (code, active, qty, price, payload, meta, note) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+		[
+			PgValue.Text("tx-commit"), PgValue.Bool(true), PgValue.Int(77), PgValue.Float(2.5),
+			PgValue.Bytes([0x42 as U8]), PgValue.Json("[1,2,3]"), PgValue.Text("committed"),
+		],
+	) {
 		t.Fail("tx commit insert failed: " + e.ToString())
 	}
 	if let .Err(e) = conn.Commit() {

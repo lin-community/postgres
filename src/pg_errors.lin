@@ -50,14 +50,18 @@ def PgRow {
 	/// Returns column metadata at zero-based index `idx`, or `.None` if out of range.
 
 	pub fun Column(self, idx: I64) -> ?ColumnInfo {
-		if idx < 0 || idx >= self.columns.Len() { return .None }
+		if idx < 0 || idx >= self.columns.Len() {
+			return .None
+		}
 		.Some(self.columns[idx])
 	}
 
 	/// Returns `true` if the column at `idx` is SQL `NULL` (or out of bounds).
 
 	pub fun IsNull(self, idx: I64) -> Bool {
-		if idx < 0 || idx >= self.rawFields.Len() { return true }
+		if idx < 0 || idx >= self.rawFields.Len() {
+			return true
+		}
 		match self.rawFields[idx] {
 			.None => true
 			.Some(_) => false
@@ -113,9 +117,15 @@ def PgRow {
 		let s = try self.GetString(idx)
 		let t = s.Trim()
 		let lower = t.ToAsciiLower()
-		if lower == "nan" { return .Ok(0.0 / 0.0) }
-		if lower == "infinity" || lower == "inf" { return .Ok(1.0 / 0.0) }
-		if lower == "-infinity" || lower == "-inf" { return .Ok(-1.0 / 0.0) }
+		if lower == "nan" {
+			return .Ok(0.0 / 0.0)
+		}
+		if lower == "infinity" || lower == "inf" {
+			return .Ok(1.0 / 0.0)
+		}
+		if lower == "-infinity" || lower == "-inf" {
+			return .Ok(-1.0 / 0.0)
+		}
 		match F64.Parse(t) {
 			.Some(v) => .Ok(v)
 			.None => .Err(PgError.Client("postgres: cannot parse column " + idx.ToString() + " as F64: " + s))
@@ -166,24 +176,38 @@ def PgRow {
 		if idx < 0 || idx >= self.rawFields.Len() {
 			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
-		if self.IsNull(idx) { return .Ok(.Null) }
-		let oid = if idx < self.columns.Len() { self.columns[idx].typeOid } else { OID_TEXT }
-		if oid == OID_BOOL { return .Ok(.Bool(try self.GetBool(idx))) }
+		if self.IsNull(idx) {
+			return .Ok(.Null)
+		}
+		let oid = if idx < self.columns.Len() {
+			self.columns[idx].typeOid
+		} else {
+			OID_TEXT
+		}
+		if oid == OID_BOOL {
+			return .Ok(.Bool(try self.GetBool(idx)))
+		}
 		if oid == OID_INT2 || oid == OID_INT4 || oid == OID_INT8 || oid == OID_OID {
 			return .Ok(.Int(try self.GetI64(idx)))
 		}
 		if oid == OID_FLOAT4 || oid == OID_FLOAT8 {
 			return .Ok(.Float(try self.GetF64(idx)))
 		}
-		if oid == OID_BYTEA { return .Ok(.Bytes(try self.GetBytes(idx))) }
+		if oid == OID_BYTEA {
+			return .Ok(.Bytes(try self.GetBytes(idx)))
+		}
 		if oid == OID_JSON || oid == OID_JSONB {
 			return .Ok(.Json(try self.GetString(idx)))
 		}
 		if oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ {
 			return .Ok(.Timestamp(try self.GetString(idx)))
 		}
-		if oid == OID_NUMERIC { return .Ok(.Numeric(try self.GetString(idx))) }
-		if oid == OID_UUID { return .Ok(.Uuid(try self.GetString(idx))) }
+		if oid == OID_NUMERIC {
+			return .Ok(.Numeric(try self.GetString(idx)))
+		}
+		if oid == OID_UUID {
+			return .Ok(.Uuid(try self.GetString(idx)))
+		}
 		if oid == OID_BOOL_ARRAY {
 			return .Ok(.Array(try DecodePgTextArray(try self.GetString(idx), OID_BOOL)))
 		}
@@ -205,7 +229,9 @@ def PgRow {
 		if idx < 0 || idx >= self.rawFields.Len() {
 			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
-		if self.IsNull(idx) { return .Ok(.None) }
+		if self.IsNull(idx) {
+			return .Ok(.None)
+		}
 		.Ok(.Some(try self.GetString(idx)))
 	}
 
@@ -215,7 +241,9 @@ def PgRow {
 		if idx < 0 || idx >= self.rawFields.Len() {
 			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
-		if self.IsNull(idx) { return .Ok(.None) }
+		if self.IsNull(idx) {
+			return .Ok(.None)
+		}
 		.Ok(.Some(try self.GetI64(idx)))
 	}
 
@@ -225,7 +253,9 @@ def PgRow {
 		if idx < 0 || idx >= self.rawFields.Len() {
 			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
-		if self.IsNull(idx) { return .Ok(.None) }
+		if self.IsNull(idx) {
+			return .Ok(.None)
+		}
 		.Ok(.Some(try self.GetF64(idx)))
 	}
 
@@ -235,7 +265,9 @@ def PgRow {
 		if idx < 0 || idx >= self.rawFields.Len() {
 			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
-		if self.IsNull(idx) { return .Ok(.None) }
+		if self.IsNull(idx) {
+			return .Ok(.None)
+		}
 		.Ok(.Some(try self.GetBool(idx)))
 	}
 
@@ -245,7 +277,9 @@ def PgRow {
 		if idx < 0 || idx >= self.rawFields.Len() {
 			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
 		}
-		if self.IsNull(idx) { return .Ok(.None) }
+		if self.IsNull(idx) {
+			return .Ok(.None)
+		}
 		.Ok(.Some(try self.GetBytes(idx)))
 	}
 
@@ -317,7 +351,9 @@ def QueryResult {
 /// Parses the row count from a PostgreSQL `CommandComplete` tag (e.g., `"INSERT 0 1"` -> `1`, `"UPDATE 3"` -> `3`).
 pub fun ParseCommandTagRowsAffected(tag: String) -> I64 {
 	let t = tag.Trim()
-	if t == "" { return 0 }
+	if t == "" {
+		return 0
+	}
 	// Extract the last whitespace-delimited token; if it is a non-negative integer, that's the row count.
 	var lastSpace: I64 = -1
 	var i: I64 = 0
@@ -327,7 +363,9 @@ pub fun ParseCommandTagRowsAffected(tag: String) -> I64 {
 		}
 		i += 1
 	}
-	if lastSpace < 0 || lastSpace + 1 >= t.Len() { return 0 }
+	if lastSpace < 0 || lastSpace + 1 >= t.Len() {
+		return 0
+	}
 	let numStr = t.Slice(lastSpace + 1, t.Len())
 	match I64.Parse(numStr) {
 		.Some(n) => if n >= 0 { n } else { 0 }
@@ -341,7 +379,7 @@ pub fun ParseCommandTagRowsAffected(tag: String) -> I64 {
 pub fun EncodeStartupMessage(params: Map[String, String]) -> List[U8] {
 	var out: List[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8]
 	PushI32BE(out, PG_PROTOCOL_V3)
-	var keys = params.Keys()
+	let keys = params.Keys()
 	keys.Sort()
 	var i: I64 = 0
 	for i < keys.Len() {
@@ -422,7 +460,13 @@ pub fun EncodeParse(stmtName: String, sql: String, paramOids: List[I32]) -> List
 }
 
 /// Encodes an Extended Query `Bind` (`'B'`) message.
-pub fun EncodeBind(portalName: String, stmtName: String, paramFormats: List[I16], params: List[?List[U8]], resultFormats: List[I16]) -> List[U8] {
+pub fun EncodeBind(
+	portalName: String,
+	stmtName: String,
+	paramFormats: List[I16],
+	params: List[?List[U8]],
+	resultFormats: List[I16],
+) -> List[U8] {
 	var out = BeginFramedMessage(b'B')
 	PushCString(out, portalName)
 	PushCString(out, stmtName)

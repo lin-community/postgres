@@ -1,12 +1,12 @@
 [package]
 name = "postgres"
-version = "0.2.0"
-lin = ">=0.21.0"
+version = "0.3.0"
+lin = ">=0.22.0"
 entry = "src"
-description = "Pure-Lin PostgreSQL v3.0 wire protocol client with SCRAM-SHA-256/MD5/cleartext auth, extended parameterized queries, prepared statements, transactions, and connection pooling."
-description_zh = "纯 Lin 实现的 PostgreSQL v3.0 线协议客户端，支持 SCRAM-SHA-256/MD5/明文认证、参数化扩展查询、预编译语句、事务与连接池。"
+description = "Pure-Lin PostgreSQL v3.0 wire protocol client with SCRAM-SHA-256/MD5/cleartext auth, extended parameterized queries, prepared statements, transactions, connection pooling, and lin-community/db driver adapter."
+description_zh = "纯 Lin 实现的 PostgreSQL v3.0 线协议客户端，支持 SCRAM-SHA-256/MD5/明文认证、参数化扩展查询、预编译语句、事务、连接池与 lin-community/db 驱动适配。"
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/hmac" = ">=0.2.0"
-"lin-community/tls" = ">=0.3.6"
+"lin-community/db" = ">=0.2.0"
+"lin-community/tls" = ">=0.5.0"

@@ -65,23 +65,25 @@ pub const OID_INT8_ARRAY: I32 = 1016 as I32
 
 fun PushI16BE(buf: List[U8], v: I16) {
 	let u = v as U16 as U32
-	buf.Push((u >> 8 & 0xFF as U32) as U8)
-	buf.Push((u & 0xFF as U32) as U8)
+	buf.Push(((u >> 8) & (0xFF as U32)) as U8)
+	buf.Push((u & (0xFF as U32)) as U8)
 }
 
 fun PushI32BE(buf: List[U8], v: I32) {
 	let u = v as U32
-	buf.Push((u >> 24 & 0xFF as U32) as U8)
-	buf.Push((u >> 16 & 0xFF as U32) as U8)
-	buf.Push((u >> 8 & 0xFF as U32) as U8)
-	buf.Push((u & 0xFF as U32) as U8)
+	buf.Push(((u >> 24) & (0xFF as U32)) as U8)
+	buf.Push(((u >> 16) & (0xFF as U32)) as U8)
+	buf.Push(((u >> 8) & (0xFF as U32)) as U8)
+	buf.Push((u & (0xFF as U32)) as U8)
 }
 
 /// Returns `true` if `s` contains an embedded NUL (`0x00`) byte.
 pub fun HasEmbeddedNul(s: String) -> Bool {
 	var i: I64 = 0
 	for i < s.Len() {
-		if s.ByteAt(i) == 0 as U8 { return true }
+		if s.ByteAt(i) == 0 as U8 {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -103,13 +105,17 @@ fun PushCStringChecked(buf: List[U8], s: String, fieldName: String) -> Unit ! Pg
 
 /// Appends all bytes of `s` to `buf` in one bulk copy.
 fun AppendStringBytes(buf: List[U8], s: String) {
-	if s.Len() == 0 { return }
+	if s.Len() == 0 {
+		return
+	}
 	buf.AppendSlice(s.Bytes())
 }
 
 /// Appends all bytes of `src` to `buf` in one bulk copy.
 fun AppendBytes(buf: List[U8], src: List[U8]) {
-	if src.Len() == 0 { return }
+	if src.Len() == 0 {
+		return
+	}
 	buf.AppendSlice(src[0..src.Len()])
 }
 
@@ -125,7 +131,7 @@ fun PushBytes(buf: List[U8], src: List[U8]) {
 fun ReadI16BE(buf: List[U8], off: I64) -> I16 {
 	let b0 = buf[off] as U32
 	let b1 = buf[off + 1] as U32
-	(b0 << 8 | b1) as U16 as I16
+	((b0 << 8) | b1) as U16 as I16
 }
 
 fun ReadI32BE(buf: List[U8], off: I64) -> I32 {
@@ -133,14 +139,18 @@ fun ReadI32BE(buf: List[U8], off: I64) -> I32 {
 	let b1 = buf[off + 1] as U32
 	let b2 = buf[off + 2] as U32
 	let b3 = buf[off + 3] as U32
-	(b0 << 24 | b1 << 16 | b2 << 8 | b3) as I32
+	((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) as I32
 }
 
 fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! PgError {
 	var i = start
 	for i < end {
 		if buf[i] == 0 as U8 {
-			let s = if i > start { String.FromBytes(buf[start..i]) } else { "" }
+			let s = if i > start {
+				String.FromBytes(buf[start..i])
+			} else {
+				""
+			}
 			return .Ok(.(s, i + 1))
 		}
 		i += 1
@@ -162,7 +172,9 @@ fun SliceByteList(buf: List[U8], start: I64, end: I64) -> List[U8] {
 	} else {
 		end
 	}
-	if limit <= s { return [] }
+	if limit <= s {
+		return []
+	}
 	let out: List[U8] = List[U8].WithCapacity(limit - s)
 	out.AppendSlice(buf[s..limit])
 	out
@@ -179,9 +191,9 @@ fun BeginFramedMessage(tag: U8) -> List[U8] {
 /// The prefix counts itself plus all following bytes, matching PostgreSQL's framing.
 fun BackfillLengthPrefix(var out: List[U8], lengthOffset: I64) -> List[U8] {
 	let frameLen = out.Len() - lengthOffset
-	out.Set(lengthOffset, (frameLen >> 24 & 0xFF) as U8)
-	out.Set(lengthOffset + 1, (frameLen >> 16 & 0xFF) as U8)
-	out.Set(lengthOffset + 2, (frameLen >> 8 & 0xFF) as U8)
+	out.Set(lengthOffset, ((frameLen >> 24) & 0xFF) as U8)
+	out.Set(lengthOffset + 1, ((frameLen >> 16) & 0xFF) as U8)
+	out.Set(lengthOffset + 2, ((frameLen >> 8) & 0xFF) as U8)
 	out.Set(lengthOffset + 3, (frameLen & 0xFF) as U8)
 	out
 }
@@ -307,8 +319,16 @@ def PgConfig {
 			params.Set(k, self.extraParams.GetOr(k, ""))
 			i += 1
 		}
-		let user = if self.user == "" { "postgres" } else { self.user }
-		let db = if self.database == "" { user } else { self.database }
+		let user = if self.user == "" {
+			"postgres"
+		} else {
+			self.user
+		}
+		let db = if self.database == "" {
+			user
+		} else {
+			self.database
+		}
 		params.Set("user", user)
 		params.Set("database", db)
 		params.Set("client_encoding", "UTF8")
@@ -320,9 +340,15 @@ def PgConfig {
 }
 
 fun HexDigitValue(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
-	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
-	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a') as I64 + 10
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A') as I64 + 10
+	}
 	-1
 }
 
@@ -341,7 +367,7 @@ fun PercentDecode(s: String) -> String ! PgError {
 			if hi < 0 || lo < 0 {
 				return .Err(PgError.Client("postgres: invalid percent-escape in connection URL"))
 			}
-			sb.AppendByte((hi << 4 | lo) as U8)
+			sb.AppendByte(((hi << 4) | lo) as U8)
 			i += 3
 		} else {
 			sb.AppendByte(b)
@@ -372,7 +398,9 @@ fun ParseUrlUserInfo(authority: String, var cfg: PgConfig) -> String ! PgError {
 		}
 		ai += 1
 	}
-	if lastAt < 0 { return .Ok(authority) }
+	if lastAt < 0 {
+		return .Ok(authority)
+	}
 
 	let userInfo = authority.Slice(0, lastAt)
 	let hostPort = authority.Slice(lastAt + 1, authority.Len())
@@ -393,7 +421,9 @@ fun ParseUrlUserInfo(authority: String, var cfg: PgConfig) -> String ! PgError {
 }
 
 fun ParseUrlHostPort(hostPort: String, var cfg: PgConfig) -> Unit ! PgError {
-	if hostPort.Len() == 0 { return .Ok(.()) }
+	if hostPort.Len() == 0 {
+		return .Ok(.())
+	}
 	if hostPort.StartsWith("[") {
 		let closeBracket = match hostPort.IndexOf("]") {
 			.Some(idx) => idx
@@ -431,7 +461,9 @@ fun ParseUrlHostPort(hostPort: String, var cfg: PgConfig) -> Unit ! PgError {
 }
 
 fun ParseUrlQueryParams(queryPart: String, var cfg: PgConfig) -> Unit ! PgError {
-	if queryPart == "" { return .Ok(.()) }
+	if queryPart == "" {
+		return .Ok(.())
+	}
 	let pairs = queryPart.Split("&")
 	var pi: I64 = 0
 	for pi < pairs.Len() {

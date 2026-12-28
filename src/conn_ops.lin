@@ -4,8 +4,6 @@ import std.io
 
 import std.net
 
-import std.rand
-
 import std.time
 
 import tls
@@ -28,8 +26,12 @@ def PgConn {
 			return .Err(PgError.Client("postgres: failed to resolve host '" + config.host + "': no addresses"))
 		}
 		let addr = net.SocketAddr.New(addrs[0], config.port as U16)
-		let connectTimeout = if config.connectTimeoutMs > 0 { time.Duration.FromMillis(config.connectTimeoutMs) } else { time.Duration.Zero() }
-		var tcp = match net.TcpStream.ConnectWith(addr, net.ConnectOptions{ timeout: connectTimeout; noDelay: true; keepAlive: false }) {
+		let connectTimeout = if config.connectTimeoutMs > 0 {
+			time.Duration.FromMillis(config.connectTimeoutMs)
+		} else {
+			time.Duration.Zero()
+		}
+		var tcp = match net.TcpStream.ConnectWith(addr, net.ConnectConfig{ timeout: connectTimeout; noDelay: true; keepAlive: false }) {
 			.Ok(s) => s
 			.Err(e) => return .Err(PgError.Client("postgres: failed to connect to " + config.host + ":" + config.port.ToString() + ": " + e.ToString()))
 		}
@@ -235,7 +237,9 @@ def PgConn {
 	}
 
 	fun WriteWire(var self, bytes: List[U8]) -> Unit ! PgError {
-		if self.closed { return .Err(PgError.Client("postgres: connection is closed")) }
+		if self.closed {
+			return .Err(PgError.Client("postgres: connection is closed"))
+		}
 		if let .Err(e) = SendAllWire(var self.stream, bytes) {
 			self.ForceClose()
 			return .Err(e)
@@ -260,7 +264,9 @@ def PgConn {
 	}
 
 	fun ReadMessage(var self) -> BackendMessage ! PgError {
-		if self.closed { return .Err(PgError.Client("postgres: connection is closed")) }
+		if self.closed {
+			return .Err(PgError.Client("postgres: connection is closed"))
+		}
 		for {
 			let decoded = match DecodeBackendMessage(self.readBuf, self.readPos) {
 				.Ok(v) => v
@@ -381,7 +387,9 @@ def PgConn {
 			}
 		}
 
-		if hasErr { return .Err(firstErr) }
+		if hasErr {
+			return .Err(firstErr)
+		}
 		.Ok(QueryResult{
 			columns: cols
 			rows: rows
@@ -473,7 +481,9 @@ def PgConn {
 			}
 		}
 
-		if hasErr { return .Err(firstErr) }
+		if hasErr {
+			return .Err(firstErr)
+		}
 		.Ok(PreparedStatement{
 			name: name
 			sql: sql
@@ -548,7 +558,10 @@ def PgConn {
 			return .Err(PgError.Client("postgres: failed to resolve host for cancel: no addresses"))
 		}
 		let addr = net.SocketAddr.New(addrs[0], self.config.port as U16)
-		var cancelStream = match net.TcpStream.ConnectWith(addr, net.ConnectOptions{ timeout: time.Duration.Zero(); noDelay: true; keepAlive: false }) {
+		var cancelStream = match net.TcpStream.ConnectWith(
+			addr,
+			net.ConnectConfig{ timeout: time.Duration.Zero(); noDelay: true; keepAlive: false },
+		) {
 			.Ok(s) => s
 			.Err(e) => return .Err(PgError.Client("postgres: failed to connect for cancel: " + e.ToString()))
 		}

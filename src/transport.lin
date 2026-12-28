@@ -25,7 +25,9 @@ def Transport {
 		if max < 0 {
 			return .Err(io.IoError.New(.InvalidInput, "postgres: negative read limit"))
 		}
-		if max == 0 { return .Ok(0) }
+		if max == 0 {
+			return .Ok(0)
+		}
 		match *self {
 			.Plain(s) => {
 				var tcp = s
@@ -55,7 +57,9 @@ def Transport {
 	/// Plaintext TCP writes the slice directly via `TcpStream.Write` (zero copy);
 	/// TLS encrypts the payload through `TlsStream.WriteAll`.
 	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
-		if data.Len() == 0 { return .Ok(.()) }
+		if data.Len() == 0 {
+			return .Ok(.())
+		}
 		match *self {
 			.Plain(s) => {
 				var tcp = s
@@ -90,7 +94,9 @@ def Transport {
 
 	/// Sets the read timeout on the underlying transport (milliseconds; `<= 0` disables).
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
-		if ms <= 0 { return }
+		if ms <= 0 {
+			return
+		}
 		let d = time.Duration.FromMillis(ms)
 		match *self {
 			.Plain(s) => {
@@ -103,7 +109,9 @@ def Transport {
 
 	/// Sets the write timeout on the underlying transport (milliseconds; `<= 0` disables).
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
-		if ms <= 0 { return }
+		if ms <= 0 {
+			return
+		}
 		let d = time.Duration.FromMillis(ms)
 		match *self {
 			.Plain(s) => {

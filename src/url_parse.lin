@@ -72,9 +72,15 @@ pub enum TxStatus {
 def TxStatus {
 	/// Decodes a `ReadyForQuery` transaction indicator byte (`'I'`, `'T'`, `'E'`).
 	pub fun FromByte(b: U8) -> ?TxStatus {
-		if b == b'I' { return .Some(.Idle) }
-		if b == b'T' { return .Some(.InTx) }
-		if b == b'E' { return .Some(.Failed) }
+		if b == b'I' {
+			return .Some(.Idle)
+		}
+		if b == b'T' {
+			return .Some(.InTx)
+		}
+		if b == b'E' {
+			return .Some(.Failed)
+		}
 		.None
 	}
 
@@ -189,7 +195,13 @@ def PgError {
 
 def PgError: Eq, ToString {
 	pub fun Eq(self, other: PgError) -> Bool {
-		self.severity == other.severity && self.severityNonLocalized == other.severityNonLocalized && self.code == other.code && self.message == other.message && self.detail == other.detail && self.hint == other.hint && self.position == other.position && self.where == other.where && self.schema == other.schema && self.table == other.table && self.column == other.column && self.dataType == other.dataType && self.constraint == other.constraint && self.isServerError == other.isServerError
+		self.severity == other.severity &&
+			self.severityNonLocalized == other.severityNonLocalized && self.code == other.code &&
+			self.message == other.message && self.detail == other.detail &&
+			self.hint == other.hint && self.position == other.position &&
+			self.where == other.where && self.schema == other.schema && self.table == other.table &&
+			self.column == other.column && self.dataType == other.dataType &&
+			self.constraint == other.constraint && self.isServerError == other.isServerError
 	}
 
 	pub fun ToString(self) -> String {
@@ -241,7 +253,9 @@ fun DecodeErrorFieldsRange(buf: List[U8], start: I64, end: I64) -> PgError ! PgE
 	for pos < end {
 		let fieldType = buf[pos]
 		pos += 1
-		if fieldType == 0 as U8 { break }
+		if fieldType == 0 as U8 {
+			break
+		}
 		let pair = try ReadCStringAt(buf, pos, end)
 		let val = pair.0
 		pos = pair.1
@@ -346,7 +360,9 @@ pub fun DecodePgTextArray(text: String, elemOid: I32) -> List[PgValue] ! PgError
 		return .Err(PgError.Client("postgres: malformed array literal: " + text))
 	}
 	let out: List[PgValue] = []
-	if s.Len() == 2 { return .Ok(out) }
+	if s.Len() == 2 {
+		return .Ok(out)
+	}
 
 	var i: I64 = 1
 	let end = s.Len() - 1

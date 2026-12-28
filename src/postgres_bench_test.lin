@@ -20,12 +20,18 @@ fun BenchDecodeDataRowStream(b: ^testing.Bench) {
 	let stream: List[U8] = []
 	var i: I64 = 0
 	for i < 64 {
-		let fields: List[?List[U8]] = [.Some(StringToBytes("100001")), .Some(StringToBytes("alice@example.com")), .Some(StringToBytes("2026-12-20 12:34:56+00")), .Some(StringToBytes("t")), .Some(StringToBytes("99.95"))]
+		let fields: List[?List[U8]] = [
+			.Some(StringToBytes("100001")),
+			.Some(StringToBytes("alice@example.com")),
+			.Some(StringToBytes("2026-12-20 12:34:56+00")),
+			.Some(StringToBytes("t")),
+			.Some(StringToBytes("99.95")),
+		]
 		PushBytes(stream, MakeDataRowFrame(fields))
 		i += 1
 	}
 	b.SetBytes(stream.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		var off: I64 = 0
 		var count: I64 = 0
 		for off < stream.Len() {
@@ -38,7 +44,7 @@ fun BenchDecodeDataRowStream(b: ^testing.Bench) {
 			}
 		}
 		b.Keep(count)
-	})
+	}
 }
 
 @Bench
@@ -60,7 +66,7 @@ fun BenchPgRowGetByName(b: ^testing.Bench) {
 		i += 1
 	}
 	let row = PgRow.New(cols, fields)
-	b.Iter(() => {
+	b.Iter { =>
 		var totalLen: I64 = 0
 		if let .Ok(s) = row.GetStringByName("col_15") {
 			totalLen += s.Len()
@@ -72,19 +78,24 @@ fun BenchPgRowGetByName(b: ^testing.Bench) {
 			totalLen += s.Len()
 		}
 		b.Keep(totalLen)
-	})
+	}
 }
 
 @Bench
 fun BenchEncodeExtendedQuery(b: ^testing.Bench) {
-	let params: List[PgValue] = [PgValue.Text("alice@example.com"), PgValue.Int(1234567890), PgValue.Null, PgValue.Bool(true)]
+	let params: List[PgValue] = [
+		PgValue.Text("alice@example.com"),
+		PgValue.Int(1234567890),
+		PgValue.Null,
+		PgValue.Bool(true),
+	]
 	let sql = "SELECT id, email, created_at FROM users WHERE email = $1 AND id = $2 AND note IS NOT DISTINCT FROM $3 AND active = $4"
 	let probe = BuildExtendedQuery("stmt1", sql, params, true, true)
 	b.SetBytes(probe.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		let wire = BuildExtendedQuery("stmt1", sql, params, true, true)
 		b.Keep(wire.Len())
-	})
+	}
 }
 
 @Bench
@@ -103,10 +114,10 @@ fun BenchEncodeQueryLarge64KB(b: ^testing.Bench) {
 	let sql = sb.Build()
 	let probe = EncodeQuery(sql)
 	b.SetBytes(probe.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		let wire = EncodeQuery(sql)
 		b.Keep(wire.Len())
-	})
+	}
 }
 
 @Bench
@@ -115,7 +126,7 @@ fun BenchDecodeDataRow64KB(b: ^testing.Bench) {
 	let fields: List[?List[U8]] = [.Some(payload)]
 	let frame = MakeDataRowFrame(fields)
 	b.SetBytes(frame.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeBackendMessage(frame, 0) {
 			.Ok(.Some(pair)) => {
 				match pair.0 {
@@ -125,7 +136,7 @@ fun BenchDecodeDataRow64KB(b: ^testing.Bench) {
 			}
 			_ => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -152,7 +163,9 @@ fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
 			rx.Clear()
 			match srv.Read(rx, 65536) {
 				.Ok(n) => {
-					if n == 0 { break }
+					if n == 0 {
+						break
+					}
 					match io.WriteAll(var srv, rx.AsSlice()) {
 						.Ok(_) => {}
 						.Err(_) => {
@@ -187,7 +200,7 @@ fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
 	let frameLen = frame.Len()
 	let clientRx: List[U8] = List[U8].WithCapacity(65536)
 	b.SetBytes(frameLen)
-	b.Iter(() => {
+	b.Iter { =>
 		var transport = Transport.Plain(stream)
 		match SendAllWire(var transport, frame) {
 			.Ok(_) => {}
@@ -201,17 +214,31 @@ fun BenchSendRecvLoopback64KB(b: ^testing.Bench) {
 			clientRx.Clear()
 			match transport.ReadInto(clientRx, 65536) {
 				.Ok(n) => {
-					if n == 0 { break }
+					if n == 0 {
+						break
+					}
 					got += n
 				}
 				.Err(_) => break
 			}
 		}
 		b.Keep(got as U64)
-	})
+	}
 	stream.Close()
 	let res = <-srvDone ?? ""
 	if res == "ok" {
 		b.Keep(1)
+	}
+}
+
+@Bench
+fun BenchPbkdf2Scram4096(b: ^testing.Bench) {
+	let pw = StringToBytes("password")
+	let salt = StringToBytes("salt")
+	b.Iter { =>
+		match Pbkdf2HmacSha256(pw, salt, 4096, 32) {
+			.Ok(dk) => b.Keep(dk.Len())
+			.Err(_) => b.Keep(0)
+		}
 	}
 }
