@@ -1,6 +1,79 @@
-import core.bits
-import core.mem
 import std.strings
+
+/// Zero-copy byte span for a single `DataRow` column decoded by `DecodeDataRowSpansInto`.
+/// `len == -1` indicates SQL `NULL`; otherwise `buf[start..start + len]` is the raw field payload.
+pub struct FieldSpan {
+	pub start: I64
+	pub len: I64
+}
+
+/// Decodes a PostgreSQL `DataRow` (`'D'`) wire frame starting at `buf[offset..]` directly into
+/// caller-provided `dst` without allocating per-cell `List[U8]` buffers (`0 B/op`, `0 allocs/op`
+/// once `dst` has sufficient capacity).
+///
+/// - Returns `.Ok(.None)` when `buf` does not yet hold the complete frame.
+/// - Returns `.Ok(.Some(totalBytesConsumed))` when decoded.
+/// - Returns `.Err(...)` on non-`'D'` tag, forged lengths, or truncated field data.
+pub fun DecodeDataRowSpansInto(buf: Slice[U8], offset: I64, dst: List[FieldSpan]) -> ?I64 ! PgError {
+	if offset < 0 || offset > buf.Len() {
+		return .Err(PgError.Client("postgres: invalid wire buffer offset: " + offset.ToString()))
+	}
+	let avail = buf.Len() - offset
+	if avail < 5 {
+		return .Ok(.None)
+	}
+	if buf[offset] != b'D' {
+		return .Err(PgError.Client("postgres: expected DataRow ('D') message tag"))
+	}
+	let msgLen = ReadI32BESlice(buf, offset + 1) as I64
+	if msgLen < 4 {
+		return .Err(PgError.Client("postgres: invalid wire message length (< 4): " + msgLen.ToString()))
+	}
+	if msgLen > MAX_BACKEND_MESSAGE_LEN {
+		return .Err(PgError.Client("postgres: wire message length exceeds maximum (" + MAX_BACKEND_MESSAGE_LEN.ToString() +
+			" bytes): " + msgLen.ToString()))
+	}
+	let totalLen = 1 + msgLen
+	if avail < totalLen {
+		return .Ok(.None)
+	}
+	let pStart = offset + 5
+	let pEnd = offset + totalLen
+	if pEnd - pStart < 2 {
+		return .Err(PgError.Client("postgres: truncated DataRow header"))
+	}
+	let numCols = ReadI16BESlice(buf, pStart) as I64
+	if numCols < 0 {
+		return .Err(PgError.Client("postgres: negative column count in DataRow"))
+	}
+	var pos = pStart + 2
+	if numCols > (pEnd - pos) / 4 {
+		return .Err(PgError.Client("postgres: truncated field length in DataRow"))
+	}
+	dst.Clear()
+	dst.Reserve(numCols)
+	var i: I64 = 0
+	for i < numCols {
+		if pEnd - pos < 4 {
+			return .Err(PgError.Client("postgres: truncated field length in DataRow"))
+		}
+		let flen = ReadI32BESlice(buf, pos) as I64
+		pos += 4
+		if flen == -1 {
+			dst.Push(FieldSpan{ start: pos; len: -1 })
+		} else if flen < -1 {
+			return .Err(PgError.Client("postgres: invalid negative field length in DataRow"))
+		} else {
+			if pEnd - pos < flen {
+				return .Err(PgError.Client("postgres: truncated field data in DataRow"))
+			}
+			dst.Push(FieldSpan{ start: pos; len: flen })
+			pos += flen
+		}
+		i += 1
+	}
+	.Ok(.Some(totalLen))
+}
 
 /// Decoded PostgreSQL v3.0 backend wire protocol message.
 pub enum BackendMessage {
@@ -112,7 +185,8 @@ fun DecodeDataRowRange(buf: List[U8], start: I64, end: I64) -> List[?List[U8]] !
 	if end - start < 2 {
 		return .Err(PgError.Client("postgres: truncated DataRow header"))
 	}
-	let numCols = ReadI16BE(buf, start) as I64
+	let s = buf.AsSlice()
+	let numCols = ReadI16BESlice(s, start) as I64
 	if numCols < 0 {
 		return .Err(PgError.Client("postgres: negative column count in DataRow"))
 	}
@@ -122,19 +196,12 @@ fun DecodeDataRowRange(buf: List[U8], start: I64, end: I64) -> List[?List[U8]] !
 		return .Err(PgError.Client("postgres: truncated field length in DataRow"))
 	}
 	let fields: List[?List[U8]] = List[?List[U8]].WithCapacity(numCols)
-	let s = buf.AsSlice()
 	var i: I64 = 0
 	for i < numCols {
 		if end - pos < 4 {
 			return .Err(PgError.Client("postgres: truncated field length in DataRow"))
 		}
-		// SAFETY: `0 <= pos <= end <= s.Len()` and `end - pos >= 4` verified above.
-		var flen: I64 = 0
-		fixed (s) {
-			unsafe {
-				flen = bits.SwapBytes32(mem.ReadUnaligned[U32]((s.AsPtr() + pos) as *U32)) as I32 as I64
-			}
-		}
+		let flen = ReadI32BESlice(s, pos) as I64
 		pos += 4
 		if flen == -1 {
 			fields.Push(.None)
@@ -146,7 +213,7 @@ fun DecodeDataRowRange(buf: List[U8], start: I64, end: I64) -> List[?List[U8]] !
 			}
 			let cell: List[U8] = List[U8].WithCapacity(flen)
 			if flen > 0 {
-				cell.AppendSlice(buf[pos..pos + flen])
+				cell.AppendSlice(s[pos..pos + flen])
 			}
 			fields.Push(.Some(cell))
 			pos += flen

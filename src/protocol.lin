@@ -5,7 +5,6 @@
 
 import core.bits
 import core.mem
-import core.simd
 import std.strings
 
 // --- Protocol Constants & Common Type OIDs ---
@@ -68,32 +67,90 @@ pub const OID_INT8_ARRAY: I32 = 1016 as I32
 
 @Inline
 fun PushI16BE(buf: List[U8], v: I16) {
-	let old = buf.Len()
-	buf.Reserve(2)
-	// SAFETY: Reserve(2) guarantees capacity >= old + 2; both bytes are overwritten immediately.
-	unsafe {
-		buf.SetLen(old + 2)
-	}
-	let s = buf.AsSlice()
-	fixed (s) {
-		unsafe {
-			mem.WriteUnaligned[U16]((s.AsPtr() + old) as *U16, bits.SwapBytes16(v as U16))
-		}
-	}
+	let u = v as U16
+	buf.Push(((u >> 8) & 0xFFu16) as U8)
+	buf.Push((u & 0xFFu16) as U8)
 }
 
 @Inline
 fun PushI32BE(buf: List[U8], v: I32) {
-	let old = buf.Len()
-	buf.Reserve(4)
-	// SAFETY: Reserve(4) guarantees capacity >= old + 4; all 4 bytes are overwritten immediately.
-	unsafe {
-		buf.SetLen(old + 4)
-	}
-	let s = buf.AsSlice()
-	fixed (s) {
+	let u = v as U32
+	buf.Push(((u >> 24) & 0xFFu32) as U8)
+	buf.Push(((u >> 16) & 0xFFu32) as U8)
+	buf.Push(((u >> 8) & 0xFFu32) as U8)
+	buf.Push((u & 0xFFu32) as U8)
+}
+
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+	/// `@NoGC` 64-bit SWAR scan finding the first NUL (`0x00`) byte in `p[start..end]`.
+	@NoGC
+	@Inline
+	// SAFETY: Caller guarantees `p[start..end]` is valid and pinned.
+	unsafe fun FindNulPtr(p: *U8, start: I64, end: I64) -> I64 {
 		unsafe {
-			mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, bits.SwapBytes32(v as U32))
+			var i = start
+			let limit = end - 8
+			for i <= limit {
+				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
+				let m = w - 0x0101010101010101u64 & ~w & 0x8080808080808080u64
+				if m != 0u64 {
+					return i + (bits.TrailingZeros64(m) >> 3)
+				}
+				i += 8
+			}
+			for i < end {
+				if *(p + i) == 0u8 {
+					return i
+				}
+				i += 1
+			}
+			end
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+	@NoGC
+	@Inline
+	// SAFETY: Caller guarantees `p[start..end]` is valid and pinned.
+	unsafe fun FindNulPtr(p: *U8, start: I64, end: I64) -> I64 {
+		unsafe {
+			var i = start
+			for i < end {
+				if *(p + i) == 0u8 {
+					return i
+				}
+				i += 1
+			}
+			end
+		}
+	}
+}
+
+/// `@NoGC` hybrid scan finding the first NUL (`0x00`) byte in `s[start..end]`.
+@NoGC
+fun FindNulSlice(s: Slice[U8], start: I64, end: I64) -> I64 {
+	var i = start
+	if end - i < 16 {
+		for i < end {
+			if s[i] == 0u8 {
+				return i
+			}
+			i += 1
+		}
+		return end
+	}
+	let fastEnd = i + 8
+	for i < fastEnd {
+		if s[i] == 0u8 {
+			return i
+		}
+		i += 1
+	}
+	fixed (s) {
+		// SAFETY: `start <= i <= end <= s.Len()` while `s` is pinned.
+		unsafe {
+			FindNulPtr(s.AsPtr(), i, end)
 		}
 	}
 }
@@ -102,29 +159,7 @@ fun PushI32BE(buf: List[U8], v: I32) {
 pub fun HasEmbeddedNul(s: String) -> Bool {
 	let raw = s.Bytes()
 	let n = raw.Len()
-	var i: I64 = 0
-	// SAFETY: `0 <= i <= n == raw.Len()`; SIMD loads check overflow-safe subtraction `n - i >= 16`.
-	fixed (raw) {
-		unsafe {
-			let p = raw.AsPtr()
-			if n >= 16 {
-				let zeroVec = simd.U8x16.Zero()
-				for n - i >= 16 {
-					if simd.U8x16.Load(p + i).EqMask(zeroVec) != 0u32 {
-						return true
-					}
-					i += 16
-				}
-			}
-			for i < n {
-				if *(p + i) == 0u8 {
-					return true
-				}
-				i += 1
-			}
-		}
-	}
-	false
+	FindNulSlice(raw, 0, n) < n
 }
 
 /// Validates that `s` does not contain embedded NUL (`0x00`) bytes, which would truncate PostgreSQL C-strings.
@@ -166,18 +201,27 @@ fun PushBytes(buf: List[U8], src: List[U8]) {
 	AppendBytes(buf, src)
 }
 
+@NoGC
+@Inline
+fun ReadI16BESlice(s: Slice[U8], off: I64) -> I16 {
+	let v = ((s[off] as U16) << 8) | (s[off + 1] as U16)
+	v as I16
+}
+
+@NoGC
+@Inline
+fun ReadI32BESlice(s: Slice[U8], off: I64) -> I32 {
+	let v = ((s[off] as U32) << 24) | ((s[off + 1] as U32) << 16) | ((s[off + 2] as U32) << 8) | (s[off + 3] as U32)
+	v as I32
+}
+
 @Inline
 fun ReadI16BE(buf: List[U8], off: I64) -> I16 {
 	let s = buf.AsSlice()
 	if off < 0 || s.Len() - off < 2 {
 		panic "postgres: ReadI16BE out of bounds"
 	}
-	// SAFETY: overflow-safe subtraction check above guarantees 2 readable bytes at `off`.
-	fixed (s) {
-		unsafe {
-			bits.SwapBytes16(mem.ReadUnaligned[U16]((s.AsPtr() + off) as *U16)) as I16
-		}
-	}
+	ReadI16BESlice(s, off)
 }
 
 @Inline
@@ -186,12 +230,7 @@ fun ReadI32BE(buf: List[U8], off: I64) -> I32 {
 	if off < 0 || s.Len() - off < 4 {
 		panic "postgres: ReadI32BE out of bounds"
 	}
-	// SAFETY: overflow-safe subtraction check above guarantees 4 readable bytes at `off`.
-	fixed (s) {
-		unsafe {
-			bits.SwapBytes32(mem.ReadUnaligned[U32]((s.AsPtr() + off) as *U32)) as I32
-		}
-	}
+	ReadI32BESlice(s, off)
 }
 
 fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! PgError {
@@ -200,47 +239,14 @@ fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! 
 		return .Err(PgError.Client("postgres: unterminated C-string in wire message"))
 	}
 	let s = buf.AsSlice()
-	var i = start
-	let shortLimit = if end - start > 8 { start + 8 } else { end }
-	// SAFETY: `0 <= start <= i <= shortLimit <= end <= total == s.Len()`.
-	fixed (s) {
-		unsafe {
-			let p = s.AsPtr()
-			for i < shortLimit {
-				if *(p + i) == 0u8 {
-					let text = if i > start {
-						String.FromBytes(buf[start..i])
-					} else {
-						""
-					}
-					return .Ok(.(text, i + 1))
-				}
-				i += 1
-			}
-			if end - i >= 16 {
-				let zeroVec = simd.U8x16.Zero()
-				for end - i >= 16 {
-					let mask = simd.U8x16.Load(p + i).EqMask(zeroVec)
-					if mask != 0u32 {
-						i += bits.TrailingZeros32(mask)
-						let text = String.FromBytes(buf[start..i])
-						return .Ok(.(text, i + 1))
-					}
-					i += 16
-				}
-			}
-			for i < end {
-				if *(p + i) == 0u8 {
-					let text = if i > start {
-						String.FromBytes(buf[start..i])
-					} else {
-						""
-					}
-					return .Ok(.(text, i + 1))
-				}
-				i += 1
-			}
+	let nulIdx = FindNulSlice(s, start, end)
+	if nulIdx < end {
+		let text = if nulIdx > start {
+			String.FromBytes(s[start..nulIdx])
+		} else {
+			""
 		}
+		return .Ok(.(text, nulIdx + 1))
 	}
 	.Err(PgError.Client("postgres: unterminated C-string in wire message"))
 }
@@ -286,18 +292,16 @@ fun BeginFramedMessage(tag: U8) -> List[U8] {
 }
 
 /// Patches the big-endian length prefix at `lengthOffset` with `out.Len() - lengthOffset`.
+@Inline
 fun PatchLengthPrefixInPlace(out: List[U8], lengthOffset: I64) {
 	if lengthOffset < 0 || out.Len() - lengthOffset < 4 {
 		panic "postgres: PatchLengthPrefixInPlace out of bounds"
 	}
-	let frameLen = out.Len() - lengthOffset
-	let s = out.AsSlice()
-	// SAFETY: overflow-safe subtraction check above guarantees 4 writable bytes at `lengthOffset`.
-	fixed (s) {
-		unsafe {
-			mem.WriteUnaligned[U32]((s.AsPtr() + lengthOffset) as *U32, bits.SwapBytes32(frameLen as U32))
-		}
-	}
+	let frameLen = (out.Len() - lengthOffset) as U32
+	out[lengthOffset] = ((frameLen >> 24) & 0xFFu32) as U8
+	out[lengthOffset + 1] = ((frameLen >> 16) & 0xFFu32) as U8
+	out[lengthOffset + 2] = ((frameLen >> 8) & 0xFFu32) as U8
+	out[lengthOffset + 3] = (frameLen & 0xFFu32) as U8
 }
 
 /// Patches the big-endian length prefix at `lengthOffset` with `out.Len() - lengthOffset`.

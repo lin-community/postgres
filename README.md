@@ -26,18 +26,35 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
   - Transactions (`Begin`, `Commit`, `Rollback`, `TxStatus`) and structured SQLSTATE helpers (`IsUniqueViolation`, `IsForeignKeyViolation`, `IsNotNullViolation`, `IsCheckViolation`, `IsSerializationFailure`, `IsDeadlockDetected`)
   - Bounded connection pool (`PgPool.New`, `Acquire`, `Release`, `Exec`, `Query`, `ExecParams`, `QueryParams`, `Close`) with automatic rollback of uncommitted transactions on release.
 
-## Recent Changes (`0.3.0`)
+## Recent Changes (`0.3.3`)
 
-- Added `lin-community/db` `0.2.0` driver adapter (`OpenDatabase`, `OpenDatabaseWithLimits`, `WrapPool`) in `src/db_adapter.lin` and `src/db_pool_adapter.lin`.
-- Migrated HMAC/PBKDF2/SHA-256/Hex to `std.crypto` and `std.encoding`, removing the `lin-community/hmac` dependency.
-- Upgraded to Lin `>=0.22.0` and `lin-community/tls >=0.5.0`.
-- Added single-buffer extended query framing, `ReadUnaligned`/`SwapBytes` big-endian wire codec, SIMD NUL scanning, and bounded `DataRow` pre-allocation.
+- Replaced per-field `fixed` BE integer pinning and scalar-emulated `U8x16.EqMask` NUL scanning with zero-pin `@NoGC` big-endian helpers and `@NoGC` 64-bit SWAR NUL scanning (`HasEmbeddedNul`, `ReadCStringAt`).
+- Added zero-alloc streaming and buffer-reuse APIs: `FieldSpan`, `DecodeDataRowSpansInto` (`17.4×` faster, `825 MB/s`, `0 B/op`), `BuildExtendedQueryInto` (`0 B/op`), `EncodeQueryInto` (`0 B/op`), and `PgRow.GetFieldSlice` / `GetFieldSliceByName`.
+- Made `PgRow.GetI64`, `PgRow.GetF64`, and `PgRow.GetBool` zero-allocation on standard wire text values (`320.4 ns` combined, `0 B/op`).
+- Added per-connection reusable `writeBuf`, in-place zero-alloc `PgConn.CompactReadBuf`, and removed all 9 `box` heap allocations from `PgPool` lock paths.
+
+## Performance Benchmarks
+
+Measured on Apple M6 (`aarch64-macos`), Lin `0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms` (`0.3.2` baseline vs `0.3.3`):
+
+| Benchmark | `0.3.2` Baseline | `0.3.3` After | Speedup | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchDecodeDataRowStream` (64 rows × 5 cols) | 101.1 us | **91.0 us** | 1.11× | 52.3 MB/s | 27.9 KB | 765 |
+| `BenchDecodeDataRowStreamSpansInto` (zero-alloc) | 101.1 us | **5.8 us** | **17.43×** | **825.0 MB/s** | **0 B** | **0** |
+| `BenchEncodeExtendedQuery` | 1.5 us | **1.3 us** | 1.15× | 179.9 MB/s | 303 B | 2 |
+| `BenchEncodeExtendedQueryInto` (zero-alloc) | 1.5 us | **983.1 ns** | **1.53×** | **231.9 MB/s** | **0 B** | **0** |
+| `BenchEncodeQueryLarge64KB` | 1.5 us | **1.3 us** | 1.15× | **13.10 GB/s** | 18.5 KB | 2 |
+| `BenchDecodeDataRow64KB` | 3.4 us | **3.0 us** | 1.13× | **20.36 GB/s** | 64.1 KB | 4 |
+| `BenchPgRowGetByName` | 821.9 ns | **744.0 ns** | 1.10× | - | 48 B | 3 |
+| `BenchPgRowGetTypedZeroAlloc` (`I64`+`Bool`+`F64`) | - | **320.4 ns** | - | - | **0 B** | **0** |
+| `BenchPgWireProtocolZeroCopyDecode` | 222.3 ns | **203.1 ns** | 1.09× | **577.6 MB/s** | 16 B | 1 |
+| `BenchSendRecvLoopback64KB` | 42.4 us | **35.5 us** | 1.19× | **1.72 GB/s** | 0 B | 0 |
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/postgres" = "0.3.0"
+"lin-community/postgres" = "0.3.3"
 ```
 
 ```bash

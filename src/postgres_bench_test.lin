@@ -242,3 +242,108 @@ fun BenchPbkdf2Scram4096(b: ^testing.Bench) {
 		}
 	}
 }
+
+@Bench
+fun BenchDecodeDataRowStreamSpansInto(b: ^testing.Bench) {
+	let stream: List[U8] = []
+	var i: I64 = 0
+	for i < 64 {
+		let fields: List[?List[U8]] = [
+			.Some(StringToBytes("100001")),
+			.Some(StringToBytes("alice@example.com")),
+			.Some(StringToBytes("2026-12-20 12:34:56+00")),
+			.Some(StringToBytes("t")),
+			.Some(StringToBytes("99.95")),
+		]
+		PushBytes(stream, MakeDataRowFrame(fields))
+		i += 1
+	}
+	let streamSlice = stream.AsSlice()
+	let spans = List[FieldSpan].WithCapacity(8)
+	b.SetBytes(stream.Len())
+	b.Iter { =>
+		var off: I64 = 0
+		var count: I64 = 0
+		for off < streamSlice.Len() {
+			match DecodeDataRowSpansInto(streamSlice, off, spans) {
+				.Ok(.Some(n)) => {
+					off += n
+					count += spans.Len()
+				}
+				_ => break
+			}
+		}
+		b.Keep(count)
+	}
+}
+
+@Bench
+fun BenchEncodeExtendedQueryInto(b: ^testing.Bench) {
+	let params: List[PgValue] = [
+		PgValue.Text("alice@example.com"),
+		PgValue.Int(1234567890),
+		PgValue.Null,
+		PgValue.Bool(true),
+	]
+	let paramSlice = params.AsSlice()
+	let sql = "SELECT id, email, created_at FROM users WHERE email = $1 AND id = $2 AND note IS NOT DISTINCT FROM $3 AND active = $4"
+	let wire = List[U8].WithCapacity(512)
+	BuildExtendedQueryInto(wire, "stmt1", sql, paramSlice, true, true)
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		BuildExtendedQueryInto(wire, "stmt1", sql, paramSlice, true, true)
+		b.Keep(wire.Len())
+	}
+}
+
+@Bench
+fun BenchPgRowGetTypedZeroAlloc(b: ^testing.Bench) {
+	let cols: List[ColumnInfo] = [
+		ColumnInfo{
+			name: "id"
+			tableOid: 0 as I32
+			columnAttrNum: 1 as I16
+			typeOid: OID_INT8
+			typeSize: 8 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "active"
+			tableOid: 0 as I32
+			columnAttrNum: 2 as I16
+			typeOid: OID_BOOL
+			typeSize: 1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "price"
+			tableOid: 0 as I32
+			columnAttrNum: 3 as I16
+			typeOid: OID_FLOAT8
+			typeSize: 8 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+	]
+	let fields: List[?List[U8]] = [
+		.Some(StringToBytes("100001")), .Some(StringToBytes("t")), .Some(StringToBytes("99.95")),
+	]
+	let row = PgRow.New(cols, fields)
+	b.Iter { =>
+		let id = match row.GetI64(0) {
+			.Ok(v) => v
+			.Err(_) => 0
+		}
+		let ok = match row.GetBool(1) {
+			.Ok(v) => if v { 1 } else { 0 }
+			.Err(_) => 0
+		}
+		let price = match row.GetF64(2) {
+			.Ok(v) => v as I64
+			.Err(_) => 0
+		}
+		b.Keep(id + ok + price)
+	}
+}

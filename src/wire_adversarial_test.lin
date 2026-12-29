@@ -257,3 +257,100 @@ fun TestPgWireFrameBombsTruncationsAndUnknownTags(t: ^testing.Test) {
 	)
 	t.Assert(ParseConnUrl("postgres://alice:pw@127.0.0.1:5432/db?k=v%00z").IsErr(), "NUL in extra param must fail")
 }
+
+@Test
+fun TestZeroAllocDataRowSpansIntoAndRowTypedFastPaths(t: ^testing.Test) {
+	// 1. DecodeDataRowSpansInto round-trip with NULL, empty, and multi-byte fields + fail-closed checks.
+	let fields: List[?List[U8]] = [
+		.Some(StringToBytes("-9223372036854775808")),
+		.None,
+		.Some(StringToBytes("")),
+		.Some(StringToBytes("3.14159")),
+		.Some(StringToBytes("t")),
+	]
+	let frame = MakeDataRowFrame(fields)
+	let spans = List[FieldSpan].WithCapacity(8)
+	let frameSlice = frame.AsSlice()
+	let consumed = t.AssertOk(DecodeDataRowSpansInto(frameSlice, 0, spans))
+	t.Equal(consumed, .Some(frame.Len()))
+	t.Equal(spans.Len(), 5)
+	t.Equal(String.FromBytes(frameSlice[spans[0].start..spans[0].start + spans[0].len]), "-9223372036854775808")
+	t.Equal(spans[1].len, -1)
+	t.Equal(spans[2].len, 0)
+	t.Equal(String.FromBytes(frameSlice[spans[3].start..spans[3].start + spans[3].len]), "3.14159")
+	t.Equal(String.FromBytes(frameSlice[spans[4].start..spans[4].start + spans[4].len]), "t")
+
+	// Truncated frame returns .Ok(.None).
+	t.Equal(t.AssertOk(DecodeDataRowSpansInto(frameSlice[0..frame.Len() - 1], 0, spans)), .None)
+	// Non-'D' tag rejected.
+	t.Assert(DecodeDataRowSpansInto(EncodeSync().AsSlice(), 0, spans).IsErr())
+	// Forged column count rejected without allocating.
+	let forged = FrameMessage(b'D', [0x7Fu8, 0xFFu8])
+	t.Assert(DecodeDataRowSpansInto(forged.AsSlice(), 0, spans).IsErr())
+
+	// 2. PgRow zero-alloc typed getters & GetFieldSlice / GetFieldSliceByName.
+	let cols: List[ColumnInfo] = [
+		ColumnInfo{
+			name: "id"
+			tableOid: 0 as I32
+			columnAttrNum: 1 as I16
+			typeOid: OID_INT8
+			typeSize: 8 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "note"
+			tableOid: 0 as I32
+			columnAttrNum: 2 as I16
+			typeOid: OID_TEXT
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "empty"
+			tableOid: 0 as I32
+			columnAttrNum: 3 as I16
+			typeOid: OID_TEXT
+			typeSize: -1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "score"
+			tableOid: 0 as I32
+			columnAttrNum: 4 as I16
+			typeOid: OID_FLOAT8
+			typeSize: 8 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+		ColumnInfo{
+			name: "ok"
+			tableOid: 0 as I32
+			columnAttrNum: 5 as I16
+			typeOid: OID_BOOL
+			typeSize: 1 as I16
+			typeModifier: -1 as I32
+			formatCode: FORMAT_TEXT
+		},
+	]
+	let row = PgRow.New(cols, fields)
+	t.Equal(t.AssertOk(row.GetI64(0)), -9223372036854775807 - 1)
+	t.Assert(row.GetFieldSliceByName("note") == .None)
+	match row.GetFieldSliceByName("score") {
+		.Some(bs) => t.Equal(String.FromBytes(bs), "3.14159")
+		.None => t.Fail("expected score slice")
+	}
+	let score = t.AssertOk(row.GetF64ByName("score"))
+	t.Assert(score > 3.14 && score < 3.15)
+	t.Assert(t.AssertOk(row.GetBoolByName("ok")))
+
+	// 3. EncodeQueryInto matches EncodeQuery byte-for-byte; HasEmbeddedNul SWAR boundary check.
+	let qbuf = List[U8].WithCapacity(64)
+	EncodeQueryInto(qbuf, "SELECT 1")
+	t.Equal(qbuf.AsSlice(), EncodeQuery("SELECT 1").AsSlice())
+	t.Assert(!HasEmbeddedNul("0123456789abcdef0123456789abcdef"))
+	t.Assert(HasEmbeddedNul("0123456789abcdef\0tail"))
+}

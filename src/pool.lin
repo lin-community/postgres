@@ -15,6 +15,17 @@ struct PgPoolState {
 	closed: Bool
 }
 
+struct PgPoolAcquireRes {
+	reused: ?PgConn
+	reservedId: I64
+	errMsg: String
+}
+
+struct PgPoolReleaseRes {
+	owned: Bool
+	poolClosed: Bool
+}
+
 pub struct PgPool {
 	pub config: PgConfig
 	state: Mutex[PgPoolState]
@@ -68,63 +79,43 @@ def PgPool {
 	/// Returns the current number of idle connections cached in the pool.
 
 	pub fun IdleCount(self) -> I64 {
-		let out = box (0 as I64)
-		self.state.With { st =>
-			*out = (*st).idle.Len()
-		}
-		*out
+		self.state.With { st => (*st).idle.Len() }
 	}
 
 	/// Returns the number of connections currently checked out from the pool.
 
 	pub fun ActiveCount(self) -> I64 {
-		let out = box (0 as I64)
-		self.state.With { st =>
-			*out = (*st).activeIds.Len()
-		}
-		*out
+		self.state.With { st => (*st).activeIds.Len() }
 	}
 
 	/// Returns the configured maximum total connection capacity of the pool.
 
 	pub fun MaxConns(self) -> I64 {
-		let out = box (0 as I64)
-		self.state.With { st =>
-			*out = (*st).maxConns
-		}
-		*out
+		self.state.With { st => (*st).maxConns }
 	}
 
 	/// Returns the current total number of open connections (`ActiveCount() + IdleCount()`).
 
 	pub fun TotalCount(self) -> I64 {
-		let out = box (0 as I64)
-		self.state.With { st =>
-			*out = (*st).activeIds.Len() + (*st).idle.Len()
-		}
-		*out
+		self.state.With { st => (*st).activeIds.Len() + (*st).idle.Len() }
 	}
 
 	/// Returns `true` if the pool has been closed.
 
 	pub fun IsClosed(self) -> Bool {
-		let out = box false
-		self.state.With { st =>
-			*out = (*st).closed
-		}
-		*out
+		self.state.With { st => (*st).closed }
 	}
 
 	/// Acquires a connection from the idle cache or opens a new connection if under `maxConns`.
 
 	pub fun Acquire(var self) -> PgConn ! PgError {
-		let reused = box Option[PgConn].None
-		let reservedId = box (0 as I64)
-		let errMsg = box ""
-		self.state.With { st =>
+		let acq = self.state.With { st =>
 			if (*st).closed {
-				*errMsg = "postgres: connection pool is closed"
-				return
+				return PgPoolAcquireRes{
+					reused: .None
+					reservedId: 0
+					errMsg: "postgres: connection pool is closed"
+				}
 			}
 			for (*st).idle.Len() > 0 {
 				if let .Some(popped) = (*st).idle.Pop() {
@@ -134,30 +125,32 @@ def PgPool {
 						(*st).nextConnId += 1
 						conn.poolId = cid
 						(*st).activeIds.Add(cid)
-						*reused = .Some(conn)
-						return
+						return PgPoolAcquireRes{ reused: .Some(conn); reservedId: 0; errMsg: "" }
 					}
 				}
 			}
 			if (*st).activeIds.Len() >= (*st).maxConns {
-				*errMsg = "postgres: connection pool exhausted (maxConns=" + (*st).maxConns.ToString() + ")"
-				return
+				return PgPoolAcquireRes{
+					reused: .None
+					reservedId: 0
+					errMsg: "postgres: connection pool exhausted (maxConns=" + (*st).maxConns.ToString() + ")"
+				}
 			}
 			let cid = (*st).nextConnId
 			(*st).nextConnId += 1
 			(*st).activeIds.Add(cid)
-			*reservedId = cid
+			PgPoolAcquireRes{ reused: .None; reservedId: cid; errMsg: "" }
 		}
 
-		if *errMsg != "" {
-			return .Err(PgError.Client(*errMsg))
+		if acq.errMsg != "" {
+			return .Err(PgError.Client(acq.errMsg))
 		}
-		match *reused {
+		match acq.reused {
 			.Some(c) => return .Ok(c)
 			.None => {}
 		}
 
-		let cid = *reservedId
+		let cid = acq.reservedId
 		var conn = match PgConn.Connect(self.config) {
 			.Ok(c) => c
 			.Err(e) => {
@@ -168,14 +161,15 @@ def PgPool {
 			}
 		}
 
-		let closedDuringConnect = box false
-		self.state.With { st =>
+		let closedDuringConnect = self.state.With { st =>
 			if (*st).closed {
 				_ = (*st).activeIds.Delete(cid)
-				*closedDuringConnect = true
+				true
+			} else {
+				false
 			}
 		}
-		if *closedDuringConnect {
+		if closedDuringConnect {
 			conn.Close()
 			return .Err(PgError.Client("postgres: connection pool is closed"))
 		}
@@ -195,22 +189,19 @@ def PgPool {
 			return
 		}
 
-		let owned = box false
-		let poolClosed = box false
-		self.state.With { st =>
+		let rel = self.state.With { st =>
 			if !(*st).activeIds.Has(cid) {
-				return
+				return PgPoolReleaseRes{ owned: false; poolClosed: false }
 			}
 			_ = (*st).activeIds.Delete(cid)
-			*owned = true
-			*poolClosed = (*st).closed
+			PgPoolReleaseRes{ owned: true; poolClosed: (*st).closed }
 		}
-		if !(*owned) {
+		if !rel.owned {
 			return
 		}
 
 		c.poolId = 0
-		if *poolClosed || c.IsClosed() {
+		if rel.poolClosed || c.IsClosed() {
 			c.Close()
 			return
 		}
@@ -225,14 +216,15 @@ def PgPool {
 			}
 		}
 
-		let cached = box false
-		self.state.With { st =>
+		let cached = self.state.With { st =>
 			if !(*st).closed && (*st).idle.Len() < (*st).maxIdle {
 				(*st).idle.Push(c)
-				*cached = true
+				true
+			} else {
+				false
 			}
 		}
-		if !(*cached) {
+		if !cached {
 			c.Close()
 		}
 	}

@@ -80,6 +80,7 @@ def PgConn {
 			stream: transport
 			readBuf: emptyBuf
 			readPos: 0
+			writeBuf: List[U8].WithCapacity(PG_WRITE_BUF_INIT)
 			processId: 0 as I32
 			secretKey: 0 as I32
 			txStatus: .Idle
@@ -247,6 +248,23 @@ def PgConn {
 		.Ok(.())
 	}
 
+	fun FlushWriteBuf(var self) -> Unit ! PgError {
+		if self.closed {
+			return .Err(PgError.Client("postgres: connection is closed"))
+		}
+		let res = SendSliceWire(var self.stream, self.writeBuf.AsSlice())
+		if self.writeBuf.Len() > PG_WRITE_BUF_MAX_RETAIN {
+			self.writeBuf = List[U8].WithCapacity(PG_WRITE_BUF_INIT)
+		} else {
+			self.writeBuf.Clear()
+		}
+		if let .Err(e) = res {
+			self.ForceClose()
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
 	fun CompactReadBuf(var self) {
 		let rem = self.readBuf.Len() - self.readPos
 		if rem <= 0 {
@@ -256,9 +274,20 @@ def PgConn {
 		}
 		let total = self.readBuf.Len()
 		if self.readPos >= READ_BUF_COMPACT_THRESHOLD && self.readPos * 2 >= total {
-			let compacted: List[U8] = List[U8].WithCapacity(rem)
-			compacted.AppendSlice(self.readBuf[self.readPos..total])
-			self.readBuf = compacted
+			let pos = self.readPos
+			fixed (self.readBuf) {
+				// SAFETY: `pos > 0` and `rem == total - pos > 0`, so `i < pos + i < total <= cap`;
+				// forward copy shifts unread bytes down to index 0 in-place with zero allocation.
+				unsafe {
+					let p = self.readBuf.AsPtr()
+					var i: I64 = 0
+					for i < rem {
+						p[i] = p[pos + i]
+						i += 1
+					}
+					self.readBuf.SetLen(rem)
+				}
+			}
 			self.readPos = 0
 		}
 	}
@@ -444,7 +473,8 @@ def PgConn {
 				}
 			}
 		} else {
-			try self.WriteWire(EncodeQuery(sql))
+			EncodeQueryInto(self.writeBuf, sql)
+			try self.FlushWriteBuf()
 		}
 		self.DrainQueryResponse(collectRows)
 	}
@@ -466,7 +496,8 @@ def PgConn {
 
 	pub fun QueryParams(var self, sql: String, params: List[PgValue]) -> QueryResult ! PgError {
 		try ValidatePgCString(sql, "sql")
-		try self.WriteWire(BuildExtendedQuery("", sql, params, true, true))
+		BuildExtendedQueryInto(self.writeBuf, "", sql, params.AsSlice(), true, true)
+		try self.FlushWriteBuf()
 		self.DrainQueryResponse(true)
 	}
 
@@ -475,7 +506,8 @@ def PgConn {
 
 	pub fun ExecParams(var self, sql: String, params: List[PgValue]) -> QueryResult ! PgError {
 		try ValidatePgCString(sql, "sql")
-		try self.WriteWire(BuildExtendedQuery("", sql, params, true, false))
+		BuildExtendedQueryInto(self.writeBuf, "", sql, params.AsSlice(), true, false)
+		try self.FlushWriteBuf()
 		self.DrainQueryResponse(false)
 	}
 
@@ -552,7 +584,8 @@ def PgConn {
 
 	pub fun QueryPrepared(var self, name: String, params: List[PgValue]) -> QueryResult ! PgError {
 		try ValidatePgCString(name, "statement name")
-		try self.WriteWire(BuildExtendedQuery(name, "", params, false, true))
+		BuildExtendedQueryInto(self.writeBuf, name, "", params.AsSlice(), false, true)
+		try self.FlushWriteBuf()
 		self.DrainQueryResponse(true)
 	}
 
@@ -560,7 +593,8 @@ def PgConn {
 
 	pub fun ExecPrepared(var self, name: String, params: List[PgValue]) -> QueryResult ! PgError {
 		try ValidatePgCString(name, "statement name")
-		try self.WriteWire(BuildExtendedQuery(name, "", params, false, false))
+		BuildExtendedQueryInto(self.writeBuf, name, "", params.AsSlice(), false, false)
+		try self.FlushWriteBuf()
 		self.DrainQueryResponse(false)
 	}
 

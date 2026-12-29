@@ -24,13 +24,53 @@ pub struct PreparedStatement {
 
 /// Metadata for a server-side prepared statement created by `PgConn.Prepare`.
 
-fun SendAllWire(var stream: Transport, bytes: List[U8]) -> Unit ! PgError {
+fun SendSliceWire(var stream: Transport, bytes: Slice[U8]) -> Unit ! PgError {
 	if bytes.Len() == 0 {
 		return .Ok(.())
 	}
-	match stream.WriteAll(bytes.AsSlice()) {
+	match stream.WriteAll(bytes) {
 		.Ok(_) => .Ok(.())
 		.Err(e) => .Err(PgError.Client("postgres: tcp send failed: " + e.ToString()))
+	}
+}
+
+fun SendAllWire(var stream: Transport, bytes: List[U8]) -> Unit ! PgError {
+	SendSliceWire(var stream, bytes.AsSlice())
+}
+
+/// Formats signed `I64` directly as length-prefixed PostgreSQL text parameter bytes with 0 allocs.
+fun AppendIntParam(wire: List[U8], v: I64) {
+	var digits: Array[U8, 21] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8,
+	]
+	var k: I64 = 0
+	var neg = false
+	var u: U64 = 0u64
+	if v < 0 {
+		neg = true
+		u = -(v + 1) as U64 + 1u64
+	} else {
+		u = v as U64
+	}
+	if u == 0u64 {
+		digits[0] = b'0'
+		k = 1
+	} else {
+		for u > 0u64 {
+			digits[k] = (b'0' as U64 + u % 10u64) as U8
+			u /= 10u64
+			k += 1
+		}
+	}
+	let totalLen = if neg { k + 1 } else { k }
+	PushI32BE(wire, totalLen as I32)
+	if neg {
+		wire.Push(b'-')
+	}
+	for k > 0 {
+		k -= 1
+		wire.Push(digits[k])
 	}
 }
 
@@ -41,11 +81,7 @@ fun AppendParamValue(wire: List[U8], p: PgValue) {
 			PushI32BE(wire, 1 as I32)
 			wire.Push(if v { b't' } else { b'f' })
 		}
-		.Int(v) => {
-			let s = v.ToString()
-			PushI32BE(wire, s.Len() as I32)
-			AppendStringBytes(wire, s)
-		}
+		.Int(v) => AppendIntParam(wire, v)
 		.Float(v) => {
 			let s = v.ToString()
 			PushI32BE(wire, s.Len() as I32)
@@ -87,10 +123,10 @@ fun AppendParamValue(wire: List[U8], p: PgValue) {
 	}
 }
 
-fun EstimateExtendedQueryBytes(
+fun EstimateExtendedQueryBytesSlice(
 	stmtName: String,
 	sql: String,
-	params: List[PgValue],
+	params: Slice[PgValue],
 	includeParse: Bool,
 	includeDescribe: Bool,
 ) -> I64 {
@@ -142,15 +178,19 @@ fun EstimateExtendedQueryBytes(
 	total
 }
 
-fun BuildExtendedQuery(
+/// Encodes a coalesced Extended Query sequence (`[Parse] + Bind + [Describe] + Execute + Sync`)
+/// directly into caller-provided `wire` (`0 B/op`, `0 allocs/op` once `wire` has sufficient capacity).
+pub fun BuildExtendedQueryInto(
+	wire: List[U8],
 	stmtName: String,
 	sql: String,
-	params: List[PgValue],
+	params: Slice[PgValue],
 	includeParse: Bool,
 	includeDescribe: Bool,
-) -> List[U8] {
+) {
+	wire.Clear()
 	let n = params.Len()
-	let wire: List[U8] = List[U8].WithCapacity(EstimateExtendedQueryBytes(stmtName, sql, params, includeParse, includeDescribe))
+	wire.Reserve(EstimateExtendedQueryBytesSlice(stmtName, sql, params, includeParse, includeDescribe))
 	if includeParse {
 		wire.Push(b'P')
 		let parseLenOff = wire.Len()
@@ -201,6 +241,17 @@ fun BuildExtendedQuery(
 	// Sync ('S')
 	wire.Push(b'S')
 	PushI32BE(wire, 4 as I32)
+}
+
+fun BuildExtendedQuery(
+	stmtName: String,
+	sql: String,
+	params: List[PgValue],
+	includeParse: Bool,
+	includeDescribe: Bool,
+) -> List[U8] {
+	let wire: List[U8] = []
+	BuildExtendedQueryInto(wire, stmtName, sql, params.AsSlice(), includeParse, includeDescribe)
 	wire
 }
 
@@ -320,10 +371,14 @@ fun ValidateStartupConfig(config: PgConfig) -> Unit ! PgError {
 	.Ok(.())
 }
 
+const PG_WRITE_BUF_INIT: I64 = 512
+const PG_WRITE_BUF_MAX_RETAIN: I64 = 65536
+
 pub struct PgConn {
 	stream: Transport
 	readBuf: List[U8]
 	readPos: I64
+	writeBuf: List[U8] = []
 	pub processId: I32
 	pub secretKey: I32
 	pub txStatus: TxStatus

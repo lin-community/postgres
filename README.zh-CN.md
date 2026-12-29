@@ -21,18 +21,35 @@
   - 事务（`Begin`、`Commit`、`Rollback`、`TxStatus`）与 SQLSTATE 辅助方法（`IsUniqueViolation`、`IsForeignKeyViolation`、`IsNotNullViolation`、`IsCheckViolation`、`IsSerializationFailure`、`IsDeadlockDetected`）。
   - 有界连接池（`PgPool.New`、`Acquire`、`Release`、`Exec`、`Query`、`ExecParams`、`QueryParams`、`Close`），归还时自动回滚未提交事务。
 
-## 近期变更（`0.3.0`）
+## 近期变更（`0.3.3`）
 
-- 新增 `lin-community/db` `0.2.0` 驱动适配（`src/db_adapter.lin`、`src/db_pool_adapter.lin`），提供 `postgres.OpenDatabase`、`postgres.OpenDatabaseWithLimits` 与 `postgres.WrapPool`。
-- 将 HMAC / PBKDF2 / SHA-256 / Hex 迁移至 `std.crypto` 与 `std.encoding`，移除已退场依赖 `lin-community/hmac`。
-- 升级至 Lin `>=0.22.0` 与 `lin-community/tls >=0.5.0`。
-- 新增单缓冲扩展查询封包、`ReadUnaligned`/`SwapBytes` 大端线协议编解码、SIMD NUL 扫描及有界 `DataRow` 预分配。
+- 将逐字段 `fixed` 大端整数读取与标量模拟的 `U8x16.EqMask` NUL 扫描替换为无 pin `@NoGC` 大端编解码与 `@NoGC` 64 位 SWAR NUL 扫描（`HasEmbeddedNul`、`ReadCStringAt`）。
+- 新增零分配流式解码与缓冲复用 API：`FieldSpan`、`DecodeDataRowSpansInto`（**17.4×** 提速、`825 MB/s`、`0 B/op`）、`BuildExtendedQueryInto`（`0 B/op`）、`EncodeQueryInto`（`0 B/op`）与 `PgRow.GetFieldSlice` / `GetFieldSliceByName`。
+- `PgRow.GetI64`、`PgRow.GetF64` 与 `PgRow.GetBool` 在标准文本格式下实现零 `String` 分配直接解析（三项合计 `320.4 ns`、`0 B/op`）。
+- 为 `PgConn` 增加复用写缓冲 `writeBuf` 与原地零分配 `CompactReadBuf`，并消除 `PgPool` 加锁路径上全部 9 次 `box` 堆分配。
+
+## 性能基准
+
+测于 Apple M6（`aarch64-macos`）、Lin `0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`（`0.3.2` 基线对比 `0.3.3`）：
+
+| 基准 | `0.3.2` 基线 | `0.3.3` 优化后 | 提速 | 吞吐 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchDecodeDataRowStream`（64 行 × 5 列） | 101.1 us | **91.0 us** | 1.11× | 52.3 MB/s | 27.9 KB | 765 |
+| `BenchDecodeDataRowStreamSpansInto`（零分配） | 101.1 us | **5.8 us** | **17.43×** | **825.0 MB/s** | **0 B** | **0** |
+| `BenchEncodeExtendedQuery` | 1.5 us | **1.3 us** | 1.15× | 179.9 MB/s | 303 B | 2 |
+| `BenchEncodeExtendedQueryInto`（零分配） | 1.5 us | **983.1 ns** | **1.53×** | **231.9 MB/s** | **0 B** | **0** |
+| `BenchEncodeQueryLarge64KB` | 1.5 us | **1.3 us** | 1.15× | **13.10 GB/s** | 18.5 KB | 2 |
+| `BenchDecodeDataRow64KB` | 3.4 us | **3.0 us** | 1.13× | **20.36 GB/s** | 64.1 KB | 4 |
+| `BenchPgRowGetByName` | 821.9 ns | **744.0 ns** | 1.10× | - | 48 B | 3 |
+| `BenchPgRowGetTypedZeroAlloc`（`I64`+`Bool`+`F64`） | - | **320.4 ns** | - | - | **0 B** | **0** |
+| `BenchPgWireProtocolZeroCopyDecode` | 222.3 ns | **203.1 ns** | 1.09× | **577.6 MB/s** | 16 B | 1 |
+| `BenchSendRecvLoopback64KB` | 42.4 us | **35.5 us** | 1.19× | **1.72 GB/s** | 0 B | 0 |
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/postgres" = "0.3.0"
+"lin-community/postgres" = "0.3.3"
 ```
 
 ```bash
