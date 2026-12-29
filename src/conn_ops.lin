@@ -398,9 +398,36 @@ def PgConn {
 		})
 	}
 
+	/// Writes a tagged PostgreSQL v3 frame via zero-copy vectored I/O (`writev` on plain TCP).
+	pub fun WriteTaggedFrameVectored(var self, tag: U8, body: Slice[U8]) -> Unit ! PgError {
+		let msgLen = 4 + body.Len()
+		let hdr: Array[U8, 5] = [
+			tag, ((msgLen >> 24) & 0xFF) as U8, ((msgLen >> 16) & 0xFF) as U8,
+			((msgLen >> 8) & 0xFF) as U8, (msgLen & 0xFF) as U8,
+		]
+		match self.stream.WritePair(hdr.AsSlice(), body) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(PgError.Client("postgres: vectored tcp send failed: " + e.ToString()))
+		}
+	}
+
 	fun RunSimpleQuery(var self, sql: String, collectRows: Bool) -> QueryResult ! PgError {
 		try ValidatePgCString(sql, "sql")
-		try self.WriteWire(EncodeQuery(sql))
+		if sql.Len() >= 256 {
+			let msgLen = 4 + sql.Len() + 1
+			let hdr: Array[U8, 5] = [
+				b'Q', ((msgLen >> 24) & 0xFF) as U8, ((msgLen >> 16) & 0xFF) as U8,
+				((msgLen >> 8) & 0xFF) as U8, (msgLen & 0xFF) as U8,
+			]
+			let nul: Array[U8, 1] = [0u8]
+			let bufs: Array[Slice[U8], 3] = [hdr.AsSlice(), sql.Bytes(), nul.AsSlice()]
+			match self.stream.WriteVectored(bufs[0..3]) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(PgError.Client("postgres: vectored tcp send failed: " + e.ToString()))
+			}
+		} else {
+			try self.WriteWire(EncodeQuery(sql))
+		}
 		self.DrainQueryResponse(collectRows)
 	}
 

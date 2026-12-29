@@ -381,6 +381,50 @@ pub fun EncodePgFramesShared(frames: List[PgWireFrame]) -> smart_socket.SharedBy
 	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
 }
 
+/// Encodes and sends a tagged PG v3 frame using zero-copy `WriteVectoredPair`
+/// (`5-byte [tag, BE len]` header + owned `payload` without concatenating buffers).
+pub fun WritePgFrameVectored(
+	session: smart_socket.Session,
+	tag: U8,
+	var payload: List[U8],
+	maxFrameBytes: I64,
+) -> Unit ! smart_socket.SocketError {
+	let maxLen = EffectiveMaxPgFrameBytes(maxFrameBytes)
+	let msgLen = 4 + payload.Len()
+	if msgLen > maxLen {
+		return .Err(smart_socket.SocketError.New(.LimitExceeded, "postgres: tagged frame exceeds maxFrameBytes"))
+	}
+	var hdr = List[U8].WithCapacity(5)
+	hdr.Push(tag)
+	PushI32BE(hdr, msgLen as I32)
+	session.WriteVectoredPair(var hdr, var payload)
+}
+
+/// Sends a PostgreSQL Simple Query (`'Q'`) using a zero-copy 3-segment vectored write
+/// (`[5B header, sql bytes, 0x00 terminator]`) without copying the SQL payload.
+pub fun WritePgSimpleQueryVectored(session: smart_socket.Session, sql: String) -> Unit ! smart_socket.SocketError {
+	let sqlLen = sql.Len()
+	let msgLen = 4 + sqlLen + 1
+	if msgLen > MAX_BACKEND_MESSAGE_LEN {
+		return .Err(smart_socket.SocketError.New(.LimitExceeded, "postgres: simple query exceeds max frame size"))
+	}
+	let hdr = List[U8].WithCapacity(5)
+	hdr.Push(b'Q')
+	PushI32BE(hdr, msgLen as I32)
+	let body = List[U8].WithCapacity(sqlLen)
+	if sqlLen > 0 {
+		body.AppendSlice(sql.Bytes())
+	}
+	let nul: List[U8] = [0u8]
+	var segs: List[smart_socket.WriteSegment] = List[smart_socket.WriteSegment].WithCapacity(3)
+	segs.Push(.Owned(hdr))
+	if sqlLen > 0 {
+		segs.Push(.Owned(body))
+	}
+	segs.Push(.Owned(nul))
+	session.WriteVectoredSegments(var segs)
+}
+
 /// Enqueues an immutable `smart_socket.SharedBytes` PG v3 payload onto `session` with zero copy.
 pub fun WritePgShared(
 	session: smart_socket.Session,
