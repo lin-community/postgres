@@ -6,7 +6,8 @@
 
 ## 特性
 
-- **100% 纯 Lin（`[pure]`）与纯 Lin 依赖**：仅依赖纯 Lin 包 `lin-community/db`（`>=0.2.0`）与 `lin-community/tls`（`>=0.5.0`），基于标准库（`std.crypto`、`std.encoding`、`std.strings`、`std.rand`、`std.net` v2、`std.io`）构建，无需 C/libpq/OpenSSL FFI。MD5、HMAC-SHA-256、PBKDF2-HMAC-SHA-256 与 SCRAM-SHA-256 状态机直接运行在 `std.crypto` 上。
+- **100% 纯 Lin（`[pure]`）与纯 Lin 依赖**：仅依赖纯 Lin 包 `lin-community/db`（`>=0.2.0`）、`lin-community/tls`（`>=0.5.0`）与 `lin-community/smart-socket`（`^0.2.3`），基于标准库（`std.crypto`、`std.encoding`、`std.strings`、`std.rand`、`std.net` v2、`std.io`）构建，无需 C/libpq/OpenSSL FFI。MD5、HMAC-SHA-256、PBKDF2-HMAC-SHA-256 与 SCRAM-SHA-256 状态机直接运行在 `std.crypto` 上。
+- **`smart-socket` 传输适配器（`src/smart_transport.lin`）**：提供 `PgWireProtocol` 与 `PgWireStartupProtocol`（基于 `smart_socket.ReadBuffer` 的 1 字节类型标签 + 4 字节大端长度 PG v3 零拷贝分帧）、`DecodePgFramesZeroCopy`、有界 `PgFrameBufferPool`、`SharedBytes` 管线化查询批写（`EncodePgPipelineBatchShared`、`EncodePgExtendedPipelineShared`）以及 `SSLRequest` `CustomTransport` 升级钩子（`WrapPgTlsTransport`、`BuildPgSslRequestServerAdapter`、`DialPgSslRequestCustomTransport`）。
 - **全面结构化错误 `PgError`**：所有公开可失败 API（协议编解码、URL 解析、加密/SCRAM 辅助、`PgRow` 解码、`PgConn`、`PgPool`）统一返回 `! PgError`（实现 `Eq` 与 `ToString`），内置 SQLSTATE 辅助判断。
 - **TLS 1.3（`Plain | Tls` 传输层）**：`sslmode=require|verify-ca|verify-full` 执行 PostgreSQL `SSLRequest` 协商与真实 TLS 1.3 握手（X25519MLKEM768/X25519、AES-GCM/ChaCha20-Poly1305）。默认通过系统根证书或自定义 `rootCaPem` 校验证书链与主机名，`serverName` 可覆盖 SNI/主机名校验；证书错误、主机名不匹配与明文降级尝试一律拒绝。`sslmode=disable|allow|prefer` 使用零拷贝 `std.net` v2 明文 TCP。
 - **完整 PostgreSQL v3.0 线协议编解码器**（目标平台无关）：
@@ -38,7 +39,7 @@
 lin fetch
 ```
 
-要求 Lin `>=0.22.0`。依赖：`lin-community/db >=0.2.0`、`lin-community/tls >=0.5.0`。
+要求 Lin `>=0.22.0`。依赖：`lin-community/db >=0.2.0`、`lin-community/tls >=0.5.0`、`lin-community/smart-socket ^0.2.3`。
 
 ## 快速开始
 

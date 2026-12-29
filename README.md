@@ -6,7 +6,8 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
 
 ## Features
 
-- **100% Pure Lin (`[pure]`) & Pure-Lin Dependencies Only**: Pure Lin, depending only on the pure-Lin `lin-community/db` (`>=0.2.0`) and `lin-community/tls` (`>=0.5.0`) packages; built on Lin's standard library (`std.crypto`, `std.encoding`, `std.strings`, `std.rand`, `std.net` v2, `std.io`). No C/libpq/OpenSSL FFI required. MD5, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, and the SCRAM-SHA-256 state machine run directly on `std.crypto`.
+- **100% Pure Lin (`[pure]`) & Pure-Lin Dependencies Only**: Pure Lin, depending only on the pure-Lin `lin-community/db` (`>=0.2.0`), `lin-community/tls` (`>=0.5.0`), and `lin-community/smart-socket` (`^0.2.3`) packages; built on Lin's standard library (`std.crypto`, `std.encoding`, `std.strings`, `std.rand`, `std.net` v2, `std.io`). No C/libpq/OpenSSL FFI required. MD5, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, and the SCRAM-SHA-256 state machine run directly on `std.crypto`.
+- **`smart-socket` Transport Adapter (`src/smart_transport.lin`)**: Exposes `PgWireProtocol` & `PgWireStartupProtocol` (zero-copy 1-byte tag + 4-byte BE length PG v3 framing on `smart_socket.ReadBuffer`), `DecodePgFramesZeroCopy`, bounded `PgFrameBufferPool`, `SharedBytes` pipelined query batch writers (`EncodePgPipelineBatchShared`, `EncodePgExtendedPipelineShared`), and `SSLRequest` `CustomTransport` hooks (`WrapPgTlsTransport`, `BuildPgSslRequestServerAdapter`, `DialPgSslRequestCustomTransport`).
 - **Structured `PgError` everywhere**: All public fallible APIs (protocol codec, URL parser, crypto/SCRAM helpers, `PgRow` decoders, `PgConn`, and `PgPool`) return `! PgError` implementing `Eq` and `ToString` with SQLSTATE helpers.
 - **TLS 1.3 (`Plain | Tls` transport)**: `sslmode=require|verify-ca|verify-full` performs PostgreSQL `SSLRequest` negotiation followed by a real TLS 1.3 handshake (X25519MLKEM768/X25519, AES-GCM/ChaCha20-Poly1305). Server certificates and hostnames are verified by default against the system trust store or a custom `rootCaPem`; `serverName` overrides SNI/hostname verification. Bad certificates, hostname mismatches, and plaintext downgrade attempts are always rejected. `sslmode=disable|allow|prefer` use plaintext TCP with zero-copy `std.net` v2 reads/writes.
 - **Full PostgreSQL v3.0 Wire Protocol Codec** (target-independent):
@@ -43,7 +44,7 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
 lin fetch
 ```
 
-Requires Lin `>=0.22.0`. Dependencies: `lin-community/db >=0.2.0`, `lin-community/tls >=0.5.0`.
+Requires Lin `>=0.22.0`. Dependencies: `lin-community/db >=0.2.0`, `lin-community/tls >=0.5.0`, `lin-community/smart-socket ^0.2.3`.
 
 ## Quick Start
 

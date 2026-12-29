@@ -1,0 +1,490 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import smart_socket
+import std.sync
+import std.testing
+import tls
+
+fun BuildMockPgRowDescBody(colName: String, typeOid: I32) -> List[U8] {
+	let body = List[U8].WithCapacity(32)
+	PushI16BE(body, 1 as I16)
+	PushCString(body, colName)
+	PushI32BE(body, 0 as I32)
+	PushI16BE(body, 1 as I16)
+	PushI32BE(body, typeOid)
+	PushI16BE(body, -1 as I16)
+	PushI32BE(body, -1 as I32)
+	PushI16BE(body, FORMAT_TEXT)
+	body
+}
+
+fun BuildMockPgDataRowBody(val: String) -> List[U8] {
+	let body = List[U8].WithCapacity(16 + val.Len())
+	PushI16BE(body, 1 as I16)
+	PushI32BE(body, val.Len() as I32)
+	AppendStringBytes(body, val)
+	body
+}
+
+fun BuildMockPgCmdCompleteBody(tag: String) -> List[U8] {
+	let body = List[U8].WithCapacity(tag.Len() + 1)
+	PushCString(body, tag)
+	body
+}
+
+@Test
+fun TestPgWireProtocolFragmentedStickyAndBounds(t: ^testing.Test) {
+	let proto = PgWireProtocol(128)
+	let dec = proto.decode
+	let enc = proto.encode
+
+	var wire = List[U8].WithCapacity(64)
+	t.Assert(enc(.Tagged(b'1', []), var wire).IsOk())
+	t.Assert(enc(.Tagged(b'Z', [b'I']), var wire).IsOk())
+
+	var rb = smart_socket.ReadBuffer.New(16, 1024)
+	// Partial 3-byte header -> .Ok(.None), cursor unchanged
+	t.Assert(rb.Append(wire.AsSlice()[0..3]).IsOk())
+	match dec(var rb) {
+		.Ok(.None) => {}
+		_ => t.Fail("expected None for partial 3-byte PG header")
+	}
+	t.Equal(rb.ReadableLen(), 3)
+
+	// Feed remaining sticky frames
+	t.Assert(rb.Append(wire.AsSlice()[3..wire.Len()]).IsOk())
+	match dec(var rb) {
+		.Ok(.Some(.Tagged(tag, body))) => {
+			t.Equal(tag, b'1')
+			t.Equal(body.Len(), 0)
+		}
+		_ => t.Fail("expected ParseComplete tagged frame")
+	}
+	match dec(var rb) {
+		.Ok(.Some(.Tagged(tag, body))) => {
+			t.Equal(tag, b'Z')
+			t.Equal(body.Len(), 1)
+			t.Equal(body[0], b'I')
+		}
+		_ => t.Fail("expected ReadyForQuery tagged frame")
+	}
+	t.Equal(rb.ReadableLen(), 0)
+
+	// Length < 4 must fail with Protocol
+	let badShort: List[U8] = [b'Z', 0u8, 0u8, 0u8, 3u8]
+	t.Assert(rb.Append(badShort.AsSlice()).IsOk())
+	match dec(var rb) {
+		.Err(e) => t.Assert(e.kind == .Protocol)
+		_ => t.Fail("expected Protocol error for msgLen < 4")
+	}
+	rb.Clear()
+
+	// Oversized length must fail fast with LimitExceeded before waiting for body
+	let badHuge: List[U8] = [b'D', 0u8, 0u8, 0x01u8, 0x00u8]
+	t.Assert(rb.Append(badHuge.AsSlice()).IsOk())
+	match dec(var rb) {
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+		_ => t.Fail("expected LimitExceeded for oversized PG frame")
+	}
+}
+
+@Test
+fun TestPgZeroCopyPoolAndPipelineBatchShared(t: ^testing.Test) {
+	let pool = PgFrameBufferPool.New(4, 4096)
+	let b1 = pool.Acquire(128)
+	b1.Push(b'Q')
+	pool.Release(b1)
+	let b2 = pool.Acquire(128)
+	t.Equal(b2.Len(), 0)
+	pool.Release(b2)
+	let st = pool.Stats()
+	t.Equal(st.0, 1)
+	t.Equal(st.1, 1)
+	t.Equal(st.2, 1)
+
+	let batch = EncodePgPipelineBatchShared(["SELECT 1", "SELECT 2", "SELECT 3"])
+	let rb = box smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert((*rb).Append(batch.AsSlice()).IsOk())
+	let tags = List[U8].New()
+	let n = match DecodePgFramesZeroCopy(rb, 4096, (tag, payload) => {
+		tags.Push(tag)
+		t.Assert(payload.Len() > 0)
+		.Ok(.())
+	}) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("DecodePgFramesZeroCopy failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(n, 3)
+	t.Equal(tags[0], b'Q')
+	t.Equal(tags[1], b'Q')
+	t.Equal(tags[2], b'Q')
+	t.Equal((*rb).ReadableLen(), 0)
+
+	// Verify extended query pipeline SharedBytes encodes Parse/Bind/Describe/Execute/Sync (5 frames)
+	let extBatch = EncodePgExtendedPipelineShared("s1", "SELECT $1::int", [PgValue.Int(42)], true, true)
+	t.Assert((*rb).Append(extBatch.AsSlice()).IsOk())
+	let extTags = List[U8].New()
+	let extCount = match DecodePgFramesZeroCopy(rb, 4096, (tag, _payload) => {
+		extTags.Push(tag)
+		.Ok(.())
+	}) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("DecodePgFramesZeroCopy extended failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(extCount, 5)
+	t.Equal(extTags[0], b'P')
+	t.Equal(extTags[1], b'B')
+	t.Equal(extTags[2], b'D')
+	t.Equal(extTags[3], b'E')
+	t.Equal(extTags[4], b'S')
+}
+
+@Test
+fun TestPgSmartSocketLoopbackMockPipelineE2E(t: ^testing.Test) {
+	let pool = PgFrameBufferPool.Default()
+	let startupMap = Mutex[Map[I64, ^atomic.Bool]].New(Map[I64, ^atomic.Bool].New())
+
+	let authOkShared = match EncodePgFramesShared([.Tagged(b'R', [0u8, 0u8, 0u8, 0u8]), .Tagged(b'Z', [b'I'])]) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodePgFramesShared authOk failed: " + e.ToString())
+			return
+		}
+	}
+
+	let srvProc = smart_socket.MessageProcessor[PgWireFrame]{
+		process: (session, frame) => {
+			match frame {
+				.Startup(code, _payload) => {
+					if code == PG_PROTOCOL_V3 {
+						startupMap.With { m =>
+							if let .Some(flag) = (*m).Get(session.Id()) {
+								(*flag).Store(false)
+							}
+						}
+						_ = WritePgShared(session, authOkShared)
+					}
+				}
+				.Tagged(tag, payload) => {
+					if tag == b'Q' {
+						let q = match ReadCStringAt(payload, 0, payload.Len()) {
+							.Ok(pr) => pr.0
+							.Err(_) => ""
+						}
+						let answer = if q == "SELECT 1" { "1" } else { "lin-pg" }
+						let rowDesc = BuildMockPgRowDescBody("val", OID_TEXT)
+						let dataRow = BuildMockPgDataRowBody(answer)
+						let cmdDone = BuildMockPgCmdCompleteBody("SELECT 1")
+						_ = WritePgFramePooled(session, pool, b'T', rowDesc.AsSlice())
+						if let .Ok(tail) = EncodePgFramesShared([.Tagged(b'D', dataRow), .Tagged(b'C', cmdDone), .Tagged(b'Z', [b'I'])]) {
+							_ = WritePgShared(session, tail)
+						}
+					}
+				}
+			}
+		}
+		onStateEvent: (session, ev) => {
+			match ev {
+				.SessionClosed => {
+					startupMap.With { m =>
+						_ = (*m).Delete(session.Id())
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	var srv = smart_socket.QuickServer[PgWireFrame].New(PgWireProtocol(65_536), srvProc).WithProtocolFactory { s =>
+		let flag = box atomic.Bool.New(true)
+		startupMap.With { m => (*m).Set(s.Id(), flag) }
+		PgWireStartupProtocol(flag, PG_MAX_STARTUP_PACKET_BYTES, 65_536)
+	}
+	t.Assert(srv.Listen("127.0.0.1", 0u16).IsOk())
+	defer {
+		srv.Shutdown()
+	}
+	t.Assert(srv.Start().IsOk())
+
+	let rxCh = Channel[PgWireFrame].New(32)
+	let cliProc = smart_socket.MessageProcessor[PgWireFrame].FromHandler { _s, frame =>
+		_ = rxCh.TrySend(frame)
+	}
+	var cli = smart_socket.QuickClient[PgWireFrame].New(PgWireProtocol(65_536), cliProc)
+	let session = match cli.Connect("127.0.0.1:" + srv.Port().ToString()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("QuickClient Connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		cli.Close()
+	}
+
+	// 1. Send PG v3 StartupMessage
+	let cfg = PgConfig.Default()
+	var startupWire = EncodeStartupMessage(cfg.StartupParams())
+	let startupShared = smart_socket.SharedBytes.FromOwned(var startupWire)
+	t.Assert(WritePgShared(session, startupShared).IsOk())
+	t.Assert(session.Flush(3000).IsOk())
+
+	let fAuth = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("timed out waiting for AuthenticationOk")
+			return
+		}
+	}
+	let fReady = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("timed out waiting for ReadyForQuery")
+			return
+		}
+	}
+	match DecodeBackendFromPgFrame(fAuth) {
+		.Ok(.Authentication(.Ok)) => {}
+		_ => t.Fail("expected AuthenticationOk")
+	}
+	match DecodeBackendFromPgFrame(fReady) {
+		.Ok(.ReadyForQuery(.Idle)) => {}
+		_ => t.Fail("expected ReadyForQuery(Idle)")
+	}
+
+	// 2. Send 2 pipelined Simple Queries in ONE zero-copy SharedBytes write
+	let pipeline = EncodePgPipelineBatchShared(["SELECT 1", "SELECT 'lin-pg'"])
+	t.Assert(WritePgShared(session, pipeline).IsOk())
+	t.Assert(session.Flush(3000).IsOk())
+
+	// Receive 2 query result sets (each: RowDescription, DataRow, CommandComplete, ReadyForQuery)
+	let values = List[String].New()
+	var qIdx: I64 = 0
+	for qIdx < 2 {
+		let fRowDesc = match rxCh.RecvTimeoutMs(5000) {
+			.Ok(f) => f
+			_ => {
+				t.Fail("timed out waiting for RowDescription")
+				return
+			}
+		}
+		let fDataRow = match rxCh.RecvTimeoutMs(5000) {
+			.Ok(f) => f
+			_ => {
+				t.Fail("timed out waiting for DataRow")
+				return
+			}
+		}
+		let fCmd = match rxCh.RecvTimeoutMs(5000) {
+			.Ok(f) => f
+			_ => {
+				t.Fail("timed out waiting for CommandComplete")
+				return
+			}
+		}
+		let fZ = match rxCh.RecvTimeoutMs(5000) {
+			.Ok(f) => f
+			_ => {
+				t.Fail("timed out waiting for ReadyForQuery")
+				return
+			}
+		}
+		let cols = match DecodeBackendFromPgFrame(fRowDesc) {
+			.Ok(.RowDescription(c)) => c
+			_ => {
+				t.Fail("expected RowDescription")
+				return
+			}
+		}
+		let fields = match DecodeBackendFromPgFrame(fDataRow) {
+			.Ok(.DataRow(fs)) => fs
+			_ => {
+				t.Fail("expected DataRow")
+				return
+			}
+		}
+		match DecodeBackendFromPgFrame(fCmd) {
+			.Ok(.CommandComplete(cmd)) => t.Equal(cmd, "SELECT 1")
+			_ => t.Fail("expected CommandComplete")
+		}
+		match DecodeBackendFromPgFrame(fZ) {
+			.Ok(.ReadyForQuery(.Idle)) => {}
+			_ => t.Fail("expected ReadyForQuery(Idle)")
+		}
+		let row = PgRow.New(cols, fields)
+		values.Push(row.GetStringByName("val") ?? "")
+		qIdx += 1
+	}
+	t.Equal(values.Len(), 2)
+	t.Equal(values[0], "1")
+	t.Equal(values[1], "lin-pg")
+}
+
+@Test
+fun TestPgSmartSocketSslRequestCustomTransportHook(t: ^testing.Test) {
+	let srvTlsCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519Typed failed: " + e.ToString())
+			return
+		}
+	}
+	let caPem = tls.EncodePemBlock("CERTIFICATE", srvTlsCfg.certChainDer[0])
+
+	let startupMap = Mutex[Map[I64, ^atomic.Bool]].New(Map[I64, ^atomic.Bool].New())
+	let readyShared = match EncodePgFramesShared([.Tagged(b'R', [0u8, 0u8, 0u8, 0u8]), .Tagged(b'Z', [b'I'])]) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodePgFramesShared failed: " + e.ToString())
+			return
+		}
+	}
+
+	let srvProc = smart_socket.MessageProcessor[PgWireFrame]{
+		process: (session, frame) => {
+			match frame {
+				.Startup(code, _) => {
+					if code == PG_PROTOCOL_V3 {
+						startupMap.With { m =>
+							if let .Some(flag) = (*m).Get(session.Id()) {
+								(*flag).Store(false)
+							}
+						}
+						_ = WritePgShared(session, readyShared)
+					}
+				}
+				.Tagged(tag, _) => {
+					if tag == b'Q' {
+						if let .Ok(sh) = EncodePgFramesShared([
+							.Tagged(b'C', BuildMockPgCmdCompleteBody("SELECT 1")),
+							.Tagged(b'Z', [b'I']),
+						]) {
+							_ = WritePgShared(session, sh)
+						}
+					}
+				}
+			}
+		}
+		onStateEvent: (session, ev) => {
+			match ev {
+				.SessionClosed => {
+					startupMap.With { m =>
+						_ = (*m).Delete(session.Id())
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	var srv = smart_socket.QuickServer[PgWireFrame]
+		.New(PgWireProtocol(65_536), srvProc)
+		.WithProtocolFactory { s =>
+			let flag = box atomic.Bool.New(true)
+			startupMap.With { m => (*m).Set(s.Id(), flag) }
+			PgWireStartupProtocol(flag, PG_MAX_STARTUP_PACKET_BYTES, 65_536)
+		}
+		.WithTransportAdapter(BuildPgSslRequestServerAdapter(.Some(srvTlsCfg), true))
+	t.Assert(srv.Listen("127.0.0.1", 0u16).IsOk())
+	defer {
+		srv.Shutdown()
+	}
+	t.Assert(srv.Start().IsOk())
+
+	var cliTlsCfg = tls.TlsClientConfig.Default()
+	cliTlsCfg.serverName = "localhost"
+	t.Assert(cliTlsCfg.AddRootCaPemTyped(caPem).IsOk())
+
+	let customTr = match DialPgSslRequestCustomTransport("127.0.0.1", srv.Port() as I64, cliTlsCfg, "localhost", 5000) {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail("DialPgSslRequestCustomTransport failed: " + e.ToString())
+			return
+		}
+	}
+
+	let rxCh = Channel[PgWireFrame].New(8)
+	let opts = smart_socket.ServerOptions{}
+	let session = smart_socket.Session.New(1, "127.0.0.1", true, opts, .None, .None)
+	let cliProc = smart_socket.MessageProcessor[PgWireFrame].FromHandler { _s, frame =>
+		_ = rxCh.TrySend(frame)
+	}
+	let wg = sync.WaitGroup.New()
+	wg.Add(1)
+	_ = spawn {
+		smart_socket.RunCustomSession(
+			session,
+			customTr,
+			opts,
+			PgWireProtocol(65_536),
+			List[smart_socket.Plugin[PgWireFrame]].New(),
+			cliProc,
+		)
+		wg.Done()
+	}
+
+	var startupWire = EncodeStartupMessage(PgConfig.Default().StartupParams())
+	t.Assert(WritePgShared(session, smart_socket.SharedBytes.FromOwned(var startupWire)).IsOk())
+	match rxCh.RecvTimeoutMs(5000) {
+		.Ok(f) => match DecodeBackendFromPgFrame(f) {
+			.Ok(.Authentication(.Ok)) => {}
+			_ => t.Fail("expected TLS AuthenticationOk")
+		}
+		_ => t.Fail("timed out waiting for TLS AuthenticationOk")
+	}
+	match rxCh.RecvTimeoutMs(5000) {
+		.Ok(f) => match DecodeBackendFromPgFrame(f) {
+			.Ok(.ReadyForQuery(.Idle)) => {}
+			_ => t.Fail("expected TLS ReadyForQuery")
+		}
+		_ => t.Fail("timed out waiting for TLS ReadyForQuery")
+	}
+
+	t.Assert(WritePgShared(session, EncodePgSimpleQueryShared("SELECT 1")).IsOk())
+	match rxCh.RecvTimeoutMs(5000) {
+		.Ok(f) => match DecodeBackendFromPgFrame(f) {
+			.Ok(.CommandComplete(cmd)) => t.Equal(cmd, "SELECT 1")
+			_ => t.Fail("expected TLS CommandComplete")
+		}
+		_ => t.Fail("timed out waiting for TLS CommandComplete")
+	}
+	match rxCh.RecvTimeoutMs(5000) {
+		.Ok(f) => match DecodeBackendFromPgFrame(f) {
+			.Ok(.ReadyForQuery(.Idle)) => {}
+			_ => t.Fail("expected TLS ReadyForQuery after query")
+		}
+		_ => t.Fail("timed out waiting for TLS ReadyForQuery after query")
+	}
+	session.Close(true)
+	wg.Wait()
+}
+
+@Bench
+fun BenchPgWireProtocolZeroCopyDecode(b: ^testing.Bench) {
+	let batch = EncodePgPipelineBatchShared([
+		"SELECT id, email FROM users WHERE id = 1",
+		"SELECT count(*) FROM orders WHERE status = 'paid'",
+		"SELECT version()",
+	])
+	let wire = batch.AsSlice()
+	let rb = box smart_socket.ReadBuffer.New(512, 4096)
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		_ = (*rb).Append(wire)
+		let count = match DecodePgFramesZeroCopy(rb, 65_536, (_tag, payload) => {
+			b.Keep(payload.Len())
+			.Ok(.())
+		}) {
+			.Ok(n) => n
+			.Err(_) => 0
+		}
+		b.Keep(count)
+	}
+}

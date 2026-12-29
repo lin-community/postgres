@@ -1,0 +1,680 @@
+//! Unified `smart-socket` wire/framing transport adapter for PostgreSQL v3.0.
+//!
+//! Provides:
+//! - `PgWireProtocol`: `smart_socket.Protocol[PgWireFrame]` zero-copy 1-byte tag + 4-byte BE
+//!   length PG v3 framing directly on `smart_socket.ReadBuffer` (plus `PgWireStartupProtocol`
+//!   for startup/SSLRequest phase transitions).
+//! - `DecodePgFramesZeroCopy`: zero-allocation slice callback decoder over `ReadBuffer`.
+//! - `PgFrameBufferPool`: bounded mutex-guarded pool of reusable frame buffers (`--race` clean).
+//! - `SharedBytes` pipelined query batch helpers (`EncodePgSimpleQueryShared`,
+//!   `EncodePgPipelineBatchShared`, `EncodePgExtendedPipelineShared`, `EncodePgFramesShared`).
+//! - `SSLRequest` (`80877103`) `CustomTransport` hooks (`WrapPgTlsTransport`,
+//!   `BuildPgSslRequestServerAdapter`, `DialPgSslRequestCustomTransport`) for TLS 1.3 upgrade
+//!   via `lin-community/tls`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import core.bits
+import core.mem
+import smart_socket
+import std.net
+import std.time
+import tls
+
+/// Default maximum startup/SSLRequest packet length (16 KiB).
+pub const PG_MAX_STARTUP_PACKET_BYTES: I64 = 16_384
+
+/// Default maximum number of buffers retained in `PgFrameBufferPool`.
+pub const PG_FRAME_POOL_MAX_ITEMS: I64 = 64
+
+/// Default maximum backing capacity (bytes) of any buffer retained in `PgFrameBufferPool`.
+pub const PG_FRAME_POOL_MAX_CAP: I64 = 65_536
+
+/// PostgreSQL v3.0 wire frame decoded or encoded by `PgWireProtocol` / `PgWireStartupProtocol`.
+pub enum PgWireFrame {
+	/// Untyped startup/negotiation packet: `(requestOrProtocolCode, payloadAfter8ByteHeader)`.
+	Startup(I32, List[U8])
+	/// Standard tagged PG v3 frame: `(tagByte, payloadAfter5ByteHeader)`.
+	Tagged(U8, List[U8])
+}
+
+/// Bounded pool of reusable PostgreSQL wire frame buffers minimizing per-query heap allocations.
+pub struct PgFrameBufferPool {
+	buffers: Mutex[List[List[U8]]]
+	maxItems: I64
+	maxBufCap: I64
+	hits: ^atomic.I64
+	misses: ^atomic.I64
+}
+
+def PgFrameBufferPool {
+	/// Creates a bounded `PgFrameBufferPool` with explicit item and capacity ceilings.
+	pub fun New(maxItems: I64, maxBufCap: I64) -> PgFrameBufferPool {
+		let items = if maxItems > 0 {
+			maxItems
+		} else {
+			PG_FRAME_POOL_MAX_ITEMS
+		}
+		let cap = if maxBufCap > 0 {
+			maxBufCap
+		} else {
+			PG_FRAME_POOL_MAX_CAP
+		}
+		PgFrameBufferPool{
+			buffers: Mutex[List[List[U8]]].New(List[List[U8]].WithCapacity(items))
+			maxItems: items
+			maxBufCap: cap
+			hits: box atomic.I64.New(0)
+			misses: box atomic.I64.New(0)
+		}
+	}
+
+	/// Creates a `PgFrameBufferPool` with default ceilings (`64` items, `64 KiB` max capacity).
+	pub fun Default() -> PgFrameBufferPool {
+		PgFrameBufferPool.New(PG_FRAME_POOL_MAX_ITEMS, PG_FRAME_POOL_MAX_CAP)
+	}
+
+	/// Acquires a cleared buffer from the pool, or allocates one with `capHint` on miss.
+	pub fun Acquire(self, capHint: I64) -> List[U8] {
+		let got: ?List[U8] = self.buffers.With { list =>
+			if (*list).Len() > 0 {
+				let idx = (*list).Len() - 1
+				let b = (*list)[idx]
+				_ = (*list).Pop()
+				.Some(b)
+			} else {
+				.None
+			}
+		}
+		match got {
+			.Some(b) => {
+				b.Clear()
+				_ = (*self.hits).FetchAdd(1)
+				b
+			}
+			.None => {
+				_ = (*self.misses).FetchAdd(1)
+				let cap = if capHint > 0 { capHint } else { 1024 }
+				List[U8].WithCapacity(cap)
+			}
+		}
+	}
+
+	/// Returns `buf` to the pool if within `maxBufCap` and `maxItems` bounds.
+	pub fun Release(self, buf: List[U8]) {
+		if buf.Cap() > self.maxBufCap {
+			return
+		}
+		buf.Clear()
+		self.buffers.With { list =>
+			if (*list).Len() < self.maxItems {
+				(*list).Push(buf)
+			}
+		}
+	}
+
+	/// Returns `(hits, misses, currentlyPooled)` pool statistics.
+	pub fun Stats(self) -> struct(I64, I64, I64) {
+		let pooled = self.buffers.With(list => (*list).Len())
+		.((*self.hits).Load(), (*self.misses).Load(), pooled)
+	}
+}
+
+@Inline
+fun ReadSliceI32BE(sl: Slice[U8], off: I64) -> I32 {
+	// SAFETY: callers validate `0 <= off` and `sl.Len() - off >= 4`.
+	fixed (sl) {
+		unsafe {
+			bits.SwapBytes32(mem.ReadUnaligned[U32]((sl.AsPtr() + off) as *U32)) as I32
+		}
+	}
+}
+
+fun EffectiveMaxPgFrameBytes(maxFrameBytes: I64) -> I64 {
+	if maxFrameBytes <= 0 || maxFrameBytes > MAX_BACKEND_MESSAGE_LEN {
+		MAX_BACKEND_MESSAGE_LEN
+	} else {
+		maxFrameBytes
+	}
+}
+
+fun EncodePgWireFrameInto(frame: PgWireFrame, out: List[U8], maxLen: I64) -> Unit ! smart_socket.SocketError {
+	match frame {
+		.Startup(code, payload) => {
+			let totalLen = 8 + payload.Len()
+			if totalLen > maxLen {
+				return .Err(smart_socket.SocketError.New(.LimitExceeded, "postgres: startup frame exceeds maxFrameBytes"))
+			}
+			out.Reserve(totalLen)
+			PushI32BE(out, totalLen as I32)
+			PushI32BE(out, code)
+			if payload.Len() > 0 {
+				out.AppendSlice(payload.AsSlice())
+			}
+			.Ok(.())
+		}
+		.Tagged(tag, payload) => {
+			let msgLen = 4 + payload.Len()
+			if msgLen > maxLen {
+				return .Err(smart_socket.SocketError.New(.LimitExceeded, "postgres: tagged frame exceeds maxFrameBytes"))
+			}
+			out.Reserve(1 + msgLen)
+			out.Push(tag)
+			PushI32BE(out, msgLen as I32)
+			if payload.Len() > 0 {
+				out.AppendSlice(payload.AsSlice())
+			}
+			.Ok(.())
+		}
+	}
+}
+
+/// Builds a `smart_socket.Protocol[PgWireFrame]` codec for standard PostgreSQL v3.0
+/// 1-byte tag + 4-byte BE length (self-inclusive) framing directly on `smart_socket.ReadBuffer`.
+///
+/// Validates `msgLen >= 4` and `msgLen <= maxFrameBytes` before allocating any payload buffer,
+/// and leaves the read cursor untouched on incomplete half-packets.
+pub fun PgWireProtocol(maxFrameBytes: I64) -> smart_socket.Protocol[PgWireFrame] {
+	let maxLen = EffectiveMaxPgFrameBytes(maxFrameBytes)
+	smart_socket.Protocol[PgWireFrame]{
+		decode: (var rb) => {
+			if rb.ReadableLen() < 5 {
+				return .Ok(.None)
+			}
+			let sl = rb.ReadableSlice()
+			let tag = sl[0]
+			let msgLen = ReadSliceI32BE(sl, 1) as I64
+			if msgLen < 4 {
+				return .Err(smart_socket.SocketError.New(.Protocol, "postgres: invalid frame length (< 4): " + msgLen.ToString()))
+			}
+			if msgLen > maxLen {
+				return .Err(smart_socket.SocketError.New(
+					.LimitExceeded,
+					"postgres: frame length " + msgLen.ToString() + " exceeds maxFrameBytes " + maxLen.ToString(),
+				))
+			}
+			let totalLen = 1 + msgLen
+			if rb.ReadableLen() < totalLen {
+				return .Ok(.None)
+			}
+			let bodyLen = msgLen - 4
+			let payload = List[U8].WithCapacity(bodyLen)
+			if bodyLen > 0 {
+				payload.AppendSlice(sl[5..totalLen])
+			}
+			rb.Consume(totalLen)
+			.Ok(.Some(.Tagged(tag, payload)))
+		}
+		encode: (frame, var out) => EncodePgWireFrameInto(frame, out, maxLen)
+	}
+}
+
+/// Builds a phase-aware `smart_socket.Protocol[PgWireFrame]` supporting untyped startup/SSLRequest
+/// packets while `*inStartup == true`, then switching seamlessly to tagged 1B+4B BE PG v3 framing.
+pub fun PgWireStartupProtocol(
+	inStartup: ^atomic.Bool,
+	maxStartupBytes: I64,
+	maxFrameBytes: I64,
+) -> smart_socket.Protocol[PgWireFrame] {
+	let maxStartup = if maxStartupBytes > 0 {
+		maxStartupBytes
+	} else {
+		PG_MAX_STARTUP_PACKET_BYTES
+	}
+	let maxLen = EffectiveMaxPgFrameBytes(maxFrameBytes)
+	smart_socket.Protocol[PgWireFrame]{
+		decode: (var rb) => {
+			if (*inStartup).Load() {
+				if rb.ReadableLen() < 8 {
+					return .Ok(.None)
+				}
+				let sl = rb.ReadableSlice()
+				let totalLen = ReadSliceI32BE(sl, 0) as I64
+				if totalLen < 8 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "postgres: startup packet length < 8"))
+				}
+				if totalLen > maxStartup {
+					return .Err(smart_socket.SocketError.New(.LimitExceeded, "postgres: startup packet exceeds limit"))
+				}
+				if rb.ReadableLen() < totalLen {
+					return .Ok(.None)
+				}
+				let code = ReadSliceI32BE(sl, 4)
+				let bodyLen = totalLen - 8
+				let payload = List[U8].WithCapacity(bodyLen)
+				if bodyLen > 0 {
+					payload.AppendSlice(sl[8..totalLen])
+				}
+				rb.Consume(totalLen)
+				.Ok(.Some(.Startup(code, payload)))
+			} else {
+				if rb.ReadableLen() < 5 {
+					return .Ok(.None)
+				}
+				let sl = rb.ReadableSlice()
+				let tag = sl[0]
+				let msgLen = ReadSliceI32BE(sl, 1) as I64
+				if msgLen < 4 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "postgres: invalid frame length (< 4)"))
+				}
+				if msgLen > maxLen {
+					return .Err(smart_socket.SocketError.New(.LimitExceeded, "postgres: frame length exceeds maxFrameBytes"))
+				}
+				let totalLen = 1 + msgLen
+				if rb.ReadableLen() < totalLen {
+					return .Ok(.None)
+				}
+				let bodyLen = msgLen - 4
+				let payload = List[U8].WithCapacity(bodyLen)
+				if bodyLen > 0 {
+					payload.AppendSlice(sl[5..totalLen])
+				}
+				rb.Consume(totalLen)
+				.Ok(.Some(.Tagged(tag, payload)))
+			}
+		}
+		encode: (frame, var out) => EncodePgWireFrameInto(frame, out, maxLen)
+	}
+}
+
+/// Decodes all complete tagged PostgreSQL v3 frames from `rb` with zero heap allocation.
+///
+/// Invokes `onFrame(tag, payloadSlice)` with a read-only zero-copy slice into `rb`
+/// before advancing the read cursor. Returns the number of frames decoded.
+pub fun DecodePgFramesZeroCopy(
+	rb: ^smart_socket.ReadBuffer,
+	maxFrameBytes: I64,
+	onFrame: (U8, Slice[U8]) -> Unit ! smart_socket.SocketError,
+) -> I64 ! smart_socket.SocketError {
+	let maxLen = EffectiveMaxPgFrameBytes(maxFrameBytes)
+	var count: I64 = 0
+	for true {
+		if (*rb).ReadableLen() < 5 {
+			break
+		}
+		let sl = (*rb).ReadableSlice()
+		let tag = sl[0]
+		let msgLen = ReadSliceI32BE(sl, 1) as I64
+		if msgLen < 4 {
+			return .Err(smart_socket.SocketError.New(.Protocol, "postgres: invalid frame length (< 4)"))
+		}
+		if msgLen > maxLen {
+			return .Err(smart_socket.SocketError.New(.LimitExceeded, "postgres: frame length exceeds maxFrameBytes"))
+		}
+		let totalLen = 1 + msgLen
+		if (*rb).ReadableLen() < totalLen {
+			break
+		}
+		let body = sl[5..totalLen]
+		try onFrame(tag, body)
+		(*rb).Consume(totalLen)
+		count += 1
+	}
+	.Ok(count)
+}
+
+/// Decodes a tagged `PgWireFrame` into a typed `BackendMessage` using the core PG v3 decoder.
+pub fun DecodeBackendFromPgFrame(frame: PgWireFrame) -> BackendMessage ! PgError {
+	match frame {
+		.Startup(_, _) => .Err(PgError.Client("postgres: unexpected untyped startup frame from backend"))
+		.Tagged(tag, payload) => {
+			let wire = FrameMessage(tag, payload)
+			match DecodeBackendMessage(wire, 0) {
+				.Ok(.Some(pair)) => .Ok(pair.0)
+				.Ok(.None) => .Err(PgError.Client("postgres: incomplete backend frame"))
+				.Err(e) => .Err(e)
+			}
+		}
+	}
+}
+
+/// Encodes a single PostgreSQL Simple Query (`'Q'`) message into immutable `smart_socket.SharedBytes`.
+pub fun EncodePgSimpleQueryShared(sql: String) -> smart_socket.SharedBytes {
+	var wire = EncodeQuery(sql)
+	smart_socket.SharedBytes.FromOwned(var wire)
+}
+
+/// Coalesces a pipeline of PostgreSQL Simple Queries into one contiguous immutable
+/// `smart_socket.SharedBytes` payload for single-write pipelined batching.
+pub fun EncodePgPipelineBatchShared(queries: List[String]) -> smart_socket.SharedBytes {
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < queries.Len() {
+		totalBytes += 6 + queries[i].Len()
+		i += 1
+	}
+	var buf = List[U8].WithCapacity(totalBytes)
+	i = 0
+	for i < queries.Len() {
+		let q = queries[i]
+		let msgLen = 4 + q.Len() + 1
+		buf.Push(b'Q')
+		PushI32BE(buf, msgLen as I32)
+		PushCString(buf, q)
+		i += 1
+	}
+	smart_socket.SharedBytes.FromOwned(var buf)
+}
+
+/// Encodes an extended query pipeline (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`)
+/// into a single contiguous immutable `smart_socket.SharedBytes` payload.
+pub fun EncodePgExtendedPipelineShared(
+	stmtName: String,
+	sql: String,
+	params: List[PgValue],
+	includeParse: Bool,
+	includeDescribe: Bool,
+) -> smart_socket.SharedBytes {
+	var wire = BuildExtendedQuery(stmtName, sql, params, includeParse, includeDescribe)
+	smart_socket.SharedBytes.FromOwned(var wire)
+}
+
+/// Coalesces an arbitrary list of `PgWireFrame` messages into a single immutable `SharedBytes`.
+pub fun EncodePgFramesShared(frames: List[PgWireFrame]) -> smart_socket.SharedBytes ! smart_socket.SocketError {
+	var buf = List[U8].WithCapacity(frames.Len() * 32)
+	var i: I64 = 0
+	for i < frames.Len() {
+		try EncodePgWireFrameInto(frames[i], buf, MAX_BACKEND_MESSAGE_LEN)
+		i += 1
+	}
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
+}
+
+/// Enqueues an immutable `smart_socket.SharedBytes` PG v3 payload onto `session` with zero copy.
+pub fun WritePgShared(
+	session: smart_socket.Session,
+	shared: smart_socket.SharedBytes,
+) -> Unit ! smart_socket.SocketError {
+	session.WriteShared(shared)
+}
+
+/// Encodes a tagged PG v3 frame using a pooled buffer from `pool`, writes it to `session`,
+/// and immediately returns the buffer to `pool`.
+pub fun WritePgFramePooled(
+	session: smart_socket.Session,
+	pool: PgFrameBufferPool,
+	tag: U8,
+	payload: Slice[U8],
+) -> Unit ! smart_socket.SocketError {
+	let msgLen = 4 + payload.Len()
+	if msgLen > MAX_BACKEND_MESSAGE_LEN {
+		return .Err(smart_socket.SocketError.New(.LimitExceeded, "postgres: tagged frame exceeds MAX_BACKEND_MESSAGE_LEN"))
+	}
+	let buf = pool.Acquire(1 + msgLen)
+	buf.Push(tag)
+	PushI32BE(buf, msgLen as I32)
+	if payload.Len() > 0 {
+		buf.AppendSlice(payload)
+	}
+	let res = session.Write(buf.AsSlice())
+	pool.Release(buf)
+	res
+}
+
+fun IsPgTlsTimeoutMessage(msg: String) -> Bool {
+	let lo = msg.ToAsciiLower()
+	lo.Contains("timed out") || lo.Contains("timeout") || lo.Contains("would block") || lo.Contains("again")
+}
+
+/// Wraps a `lin-community/tls` TLS 1.3 `TlsStream` into a `smart_socket.CustomTransport`
+/// driven by `smart_socket.RunCustomSession`'s single-owner I/O loop (`--race` clean).
+pub fun WrapPgTlsTransport(stream: tls.TlsStream) -> smart_socket.CustomTransport {
+	let tsBox = box stream
+	smart_socket.CustomTransport{
+		readInto: (dst, maxChunk) => {
+			match (*tsBox).ReadIo(dst, maxChunk) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock || IsPgTlsTimeoutMessage(e.message) {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Tls, e.message))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			var off: I64 = 0
+			let total = data.Len()
+			for off < total {
+				match (*tsBox).WriteIo(data[off..total]) {
+					.Ok(w) => {
+						if w <= 0 {
+							return .Err(smart_socket.SocketError.New(.Tls, "postgres: short TLS write"))
+						}
+						off += w
+					}
+					.Err(e) => return .Err(smart_socket.SocketError.New(.Tls, e.message))
+				}
+			}
+			.Ok(.())
+		}
+		setReadTimeoutMs: (ms) => {
+			if ms > 0 {
+				(*tsBox).SetReadTimeout(time.Duration.FromMillis(ms))
+			} else {
+				(*tsBox).SetReadTimeout(time.Duration.Zero())
+			}
+		}
+		close: () => { (*tsBox).Close() }
+	}
+}
+
+fun ReadExactPgRawTcp(var tcp: net.TcpStream, dst: List[U8], need: I64) -> Bool {
+	for dst.Len() < need {
+		let rem = need - dst.Len()
+		match tcp.Read(dst, rem) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun WriteAllPgRawTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Bool {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match tcp.Write(data[off..total]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				off += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun WrapPgPlainPrefixTransport(tcp: net.TcpStream, prefix: List[U8]) -> smart_socket.CustomTransport {
+	let tcpBox = box tcp
+	let prefBox = box prefix
+	let prefOff = box 0
+	smart_socket.CustomTransport{
+		readInto: (dst, maxChunk) => {
+			let rem = (*prefBox).Len() - *prefOff
+			if rem > 0 {
+				let take = if maxChunk > 0 && maxChunk < rem {
+					maxChunk
+				} else {
+					rem
+				}
+				dst.AppendSlice((*prefBox).AsSlice()[*prefOff..*prefOff + take])
+				*prefOff += take
+				if *prefOff >= (*prefBox).Len() {
+					(*prefBox).Clear()
+					*prefOff = 0
+				}
+				return .Ok(take)
+			}
+			match (*tcpBox).Read(dst, maxChunk) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Io, e.message))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			var off: I64 = 0
+			let total = data.Len()
+			for off < total {
+				match (*tcpBox).Write(data[off..total]) {
+					.Ok(w) => {
+						if w <= 0 {
+							return .Err(smart_socket.SocketError.New(.Io, "postgres: short TCP write"))
+						}
+						off += w
+					}
+					.Err(e) => return .Err(smart_socket.SocketError.New(.Io, e.message))
+				}
+			}
+			.Ok(.())
+		}
+		setReadTimeoutMs: (ms) => {
+			if ms > 0 {
+				(*tcpBox).SetReadTimeout(time.Duration.FromMillis(ms))
+			} else {
+				(*tcpBox).SetReadTimeout(time.Duration.Zero())
+			}
+		}
+		close: () => { (*tcpBox).Close() }
+	}
+}
+
+/// Builds a `smart_socket.QuickServer.WithTransportAdapter` hook handling PostgreSQL v3.0
+/// `SSLRequest` (`80877103`) negotiation:
+/// - When `tlsSrvOpt` is `.Some(cfg)` and client sends `SSLRequest`, replies `'S'` and upgrades
+///   in-place via `tls.TlsServer.AcceptTyped`.
+/// - When `tlsSrvOpt` is `.None` and client sends `SSLRequest`, replies `'N'` and awaits Startup.
+/// - When `requireTls` is true and client sends plaintext Startup directly, fails closed.
+pub fun BuildPgSslRequestServerAdapter(
+	tlsSrvOpt: ?tls.TlsServerConfig,
+	requireTls: Bool,
+) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError {
+	(tcp0: net.TcpStream) => {
+		var tcp = tcp0
+		_ = tcp.SetNoDelay(true)
+		tcp.SetReadTimeout(time.Duration.FromMillis(10_000))
+		tcp.SetWriteTimeout(time.Duration.FromMillis(10_000))
+
+		let hdr = List[U8].WithCapacity(16)
+		var attempts: I64 = 0
+		for attempts < 4 {
+			hdr.Clear()
+			if !ReadExactPgRawTcp(var tcp, hdr, 8) {
+				return .Err(smart_socket.SocketError.New(.Closed, "postgres: EOF before startup packet"))
+			}
+			let totalLen = ReadSliceI32BE(hdr.AsSlice(), 0) as I64
+			let code = ReadSliceI32BE(hdr.AsSlice(), 4)
+			if totalLen == 8 && code == PG_SSL_REQUEST_CODE {
+				attempts += 1
+				match tlsSrvOpt {
+					.Some(tlsCfg) => {
+						let yes: List[U8] = [b'S']
+						if !WriteAllPgRawTcp(var tcp, yes.AsSlice()) {
+							return .Err(smart_socket.SocketError.New(.Io, "postgres: failed writing SSL 'S'"))
+						}
+						match tls.TlsServer.AcceptTyped(tcp, tlsCfg) {
+							.Ok(ts) => return .Ok(WrapPgTlsTransport(ts))
+							.Err(e) => return .Err(smart_socket.SocketError.New(.Tls, e.ToString()))
+						}
+					}
+					.None => {
+						let no: List[U8] = [b'N']
+						if !WriteAllPgRawTcp(var tcp, no.AsSlice()) {
+							return .Err(smart_socket.SocketError.New(.Io, "postgres: failed writing SSL 'N'"))
+						}
+						continue
+					}
+				}
+			}
+			if totalLen == 16 && code == PG_CANCEL_REQUEST_CODE {
+				_ = ReadExactPgRawTcp(var tcp, hdr, 16)
+				return .Err(smart_socket.SocketError.New(.Closed, "postgres: cancel request"))
+			}
+			if requireTls {
+				return .Err(smart_socket.SocketError.New(.Tls, "postgres: TLS 1.3 connection required"))
+			}
+			return .Ok(WrapPgPlainPrefixTransport(tcp, hdr))
+		}
+		.Err(smart_socket.SocketError.New(.Protocol, "postgres: too many SSLRequest attempts"))
+	}
+}
+
+/// Dials a PostgreSQL server, sends an 8-byte `SSLRequest` (`80877103`), verifies the server
+/// replies `'S'` (never downgrading on `'N'`), upgrades to TLS 1.3 via `lin-community/tls`,
+/// and returns a `smart_socket.CustomTransport` ready for `smart_socket.RunCustomSession`.
+pub fun DialPgSslRequestCustomTransport(
+	host: String,
+	port: I64,
+	tlsCfg: tls.TlsClientConfig,
+	serverName: String,
+	timeoutMs: I64,
+) -> smart_socket.CustomTransport ! PgError {
+	if host.Len() == 0 {
+		return .Err(PgError.Client("postgres: host must not be empty"))
+	}
+	if port <= 0 || port > MAX_TCP_PORT {
+		return .Err(PgError.Client("postgres: invalid port"))
+	}
+	let addr = match net.SocketAddr.FromHostPort(host, port as U16) {
+		.Some(a) => a
+		.None => {
+			let ips = match net.Resolve(host) {
+				.Ok(list) => list
+				.Err(e) => return .Err(PgError.Client("postgres: DNS resolve failed: " + e.ToString()))
+			}
+			if ips.Len() == 0 {
+				return .Err(PgError.Client("postgres: DNS resolve returned no addresses"))
+			}
+			net.SocketAddr.New(ips[0], port as U16)
+		}
+	}
+	var tcp = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => return .Err(PgError.Client("postgres: TCP connect failed: " + e.ToString()))
+	}
+	_ = tcp.SetNoDelay(true)
+	if timeoutMs > 0 {
+		let d = time.Duration.FromMillis(timeoutMs)
+		tcp.SetReadTimeout(d)
+		tcp.SetWriteTimeout(d)
+	}
+	let sslReq = EncodeSslRequest()
+	if !WriteAllPgRawTcp(var tcp, sslReq.AsSlice()) {
+		tcp.Close()
+		return .Err(PgError.Client("postgres: failed sending SSLRequest"))
+	}
+	let resp = List[U8].WithCapacity(1)
+	if !ReadExactPgRawTcp(var tcp, resp, 1) {
+		tcp.Close()
+		return .Err(PgError.Client("postgres: EOF waiting for SSLRequest response"))
+	}
+	if resp[0] != b'S' {
+		tcp.Close()
+		return .Err(PgError.Client("postgres: server refused SSL upgrade (downgrade rejected)"))
+	}
+	let sni = if serverName.Len() > 0 {
+		serverName
+	} else {
+		host
+	}
+	match tls.TlsClient.HandshakeTyped(tcp, sni, tlsCfg) {
+		.Ok(ts) => .Ok(WrapPgTlsTransport(ts))
+		.Err(e) => {
+			tcp.Close()
+			.Err(PgError.Client("postgres: TLS 1.3 handshake failed: " + e.ToString()))
+		}
+	}
+}
