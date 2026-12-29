@@ -1,10 +1,12 @@
 # postgres
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
 
-- **100% Pure Lin (`[pure]`) & Pure-Lin Dependencies Only**: Pure Lin, depending only on the pure-Lin `lin-community/db` (`>=0.2.0`) and `lin-community/tls` (`>=0.3.6`) packages; built on Lin's standard library (`std.crypto`, `std.encoding`, `std.strings`, `std.rand`, `std.net` v2, `std.io`). No C/libpq/OpenSSL FFI required. MD5, PBKDF2-HMAC-SHA-256, and the SCRAM-SHA-256 state machine run directly on hardware-accelerated `std.crypto`.
+- **100% Pure Lin (`[pure]`) & Pure-Lin Dependencies Only**: Pure Lin, depending only on the pure-Lin `lin-community/db` (`>=0.2.0`) and `lin-community/tls` (`>=0.5.0`) packages; built on Lin's standard library (`std.crypto`, `std.encoding`, `std.strings`, `std.rand`, `std.net` v2, `std.io`). No C/libpq/OpenSSL FFI required. MD5, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, and the SCRAM-SHA-256 state machine run directly on `std.crypto`.
 - **Structured `PgError` everywhere**: All public fallible APIs (protocol codec, URL parser, crypto/SCRAM helpers, `PgRow` decoders, `PgConn`, and `PgPool`) return `! PgError` implementing `Eq` and `ToString` with SQLSTATE helpers.
 - **TLS 1.3 (`Plain | Tls` transport)**: `sslmode=require|verify-ca|verify-full` performs PostgreSQL `SSLRequest` negotiation followed by a real TLS 1.3 handshake (X25519MLKEM768/X25519, AES-GCM/ChaCha20-Poly1305). Server certificates and hostnames are verified by default against the system trust store or a custom `rootCaPem`; `serverName` overrides SNI/hostname verification. Bad certificates, hostname mismatches, and plaintext downgrade attempts are always rejected. `sslmode=disable|allow|prefer` use plaintext TCP with zero-copy `std.net` v2 reads/writes.
 - **Full PostgreSQL v3.0 Wire Protocol Codec** (target-independent):
@@ -23,6 +25,13 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
   - Transactions (`Begin`, `Commit`, `Rollback`, `TxStatus`) and structured SQLSTATE helpers (`IsUniqueViolation`, `IsForeignKeyViolation`, `IsNotNullViolation`, `IsCheckViolation`, `IsSerializationFailure`, `IsDeadlockDetected`)
   - Bounded connection pool (`PgPool.New`, `Acquire`, `Release`, `Exec`, `Query`, `ExecParams`, `QueryParams`, `Close`) with automatic rollback of uncommitted transactions on release.
 
+## Recent Changes (`0.3.0`)
+
+- Added `lin-community/db` `0.2.0` driver adapter (`OpenDatabase`, `OpenDatabaseWithLimits`, `WrapPool`) in `src/db_adapter.lin` and `src/db_pool_adapter.lin`.
+- Migrated HMAC/PBKDF2/SHA-256/Hex to `std.crypto` and `std.encoding`, removing the `lin-community/hmac` dependency.
+- Upgraded to Lin `>=0.22.0` and `lin-community/tls >=0.5.0`.
+- Added single-buffer extended query framing, `ReadUnaligned`/`SwapBytes` big-endian wire codec, SIMD NUL scanning, and bounded `DataRow` pre-allocation.
+
 ## Installation
 
 ```toml
@@ -33,6 +42,8 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
 ```bash
 lin fetch
 ```
+
+Requires Lin `>=0.22.0`. Dependencies: `lin-community/db >=0.2.0`, `lin-community/tls >=0.5.0`.
 
 ## Quick Start
 
@@ -46,6 +57,8 @@ pub fun OpenUnified() -> db.Database ! db.DbError {
 	postgres.OpenDatabase("postgres://user:pass@127.0.0.1:5432/app", 8, 4)
 }
 ```
+
+### Connect, Query, Prepared Statements, and Transactions
 
 ```lin
 import postgres
@@ -122,6 +135,25 @@ fun PoolExample() -> Unit ! postgres.PgError {
 }
 ```
 
+### TLS Connections
+
+```lin
+import postgres
+
+fun TlsExample() -> Unit ! postgres.PgError {
+	var cfg = postgres.PgConfig.New("db.example.com", 5432, "postgres", "secret", "mydb")
+	cfg.sslMode = "verify-full" // requires TLS 1.3; verifies certificate chain + hostname
+	cfg.rootCaPem = "-----BEGIN CERTIFICATE-----\n..." // optional custom CA bundle
+	cfg.serverName = "db.example.com" // optional SNI/hostname override (defaults to host)
+	var conn = try postgres.PgConn.Connect(cfg)
+	defer { conn.Close() }
+	_ = try conn.Ping()
+	.Ok(.())
+}
+```
+
+`sslmode=require`, `verify-ca`, and `verify-full` all enforce TLS 1.3 with full certificate-chain and hostname verification. If the server replies `N` to `SSLRequest`, the client fails with a downgrade-refusal error and never sends plaintext startup bytes.
+
 ## Testing
 
 Default unit and loopback wire-protocol tests run completely offline:
@@ -142,25 +174,6 @@ LIN_PG_TEST_URL="postgres://postgres:secret@127.0.0.1:15432/postgres" lin test -
 
 docker stop pg17-test
 ```
-
-### TLS Connections
-
-```lin
-import postgres
-
-fun TlsExample() -> Unit ! postgres.PgError {
-	var cfg = postgres.PgConfig.New("db.example.com", 5432, "postgres", "secret", "mydb")
-	cfg.sslMode = "verify-full" // requires TLS 1.3; verifies certificate chain + hostname
-	cfg.rootCaPem = "-----BEGIN CERTIFICATE-----\n..." // optional custom CA bundle
-	cfg.serverName = "db.example.com" // optional SNI/hostname override (defaults to host)
-	var conn = try postgres.PgConn.Connect(cfg)
-	defer { conn.Close() }
-	_ = try conn.Ping()
-	.Ok(.())
-}
-```
-
-`sslmode=require`, `verify-ca`, and `verify-full` all enforce TLS 1.3 with full certificate-chain and hostname verification. If the server replies `N` to `SSLRequest`, the client fails with a downgrade-refusal error and never sends plaintext startup bytes.
 
 ## Known Limitations
 
