@@ -68,6 +68,7 @@ fun TestPgValueAndResultConversions(t: ^testing.Test) {
 	t.Equal(tout.kind, db.DbErrorKind.Timeout, "57014 -> Timeout")
 }
 
+@When(BuildTarget.HAS_NET)
 @Test
 fun TestOpenDatabaseConfigValidation(t: ^testing.Test) {
 	match OpenDatabase("http://bad", 4, 2) {

@@ -182,6 +182,9 @@ fun DecodeParameterDescriptionRange(buf: List[U8], start: I64, end: I64) -> List
 /// - Returns `.Ok(.Some(.(message, totalBytesConsumed)))` when a full message is decoded.
 /// - Returns `.Err(...)` on protocol framing or payload errors.
 pub fun DecodeBackendMessage(buf: List[U8], offset: I64) -> ?struct(BackendMessage, I64) ! PgError {
+	if offset < 0 || offset > buf.Len() {
+		return .Err(PgError.Client("postgres: invalid wire buffer offset: " + offset.ToString()))
+	}
 	let avail = buf.Len() - offset
 	if avail < 5 {
 		return .Ok(.None)

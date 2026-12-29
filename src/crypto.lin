@@ -385,6 +385,9 @@ def ScramClient {
 	/// the expected server signature, and returns the `client-final-message`.
 
 	pub fun ProcessServerFirst(var self, serverFirst: String) -> String ! PgError {
+		if self.clientNonce.Len() == 0 {
+			return .Err(PgError.Client("scram: client nonce must not be empty"))
+		}
 		let parts = SplitComma(serverFirst)
 		var serverNonce = ""
 		var saltB64 = ""
@@ -399,13 +402,24 @@ def ScramClient {
 			if p.Len() >= 2 && p.ByteAt(1) == b'=' {
 				let k = p.ByteAt(0)
 				let v = p.Slice(2, p.Len())
-				if k == b'r' {
+				if k == b'm' {
+					return .Err(PgError.Client("scram: unsupported mandatory extension (m=) in server-first-message"))
+				} else if k == b'r' {
+					if hasR {
+						return .Err(PgError.Client("scram: duplicate nonce (r=) in server-first-message"))
+					}
 					serverNonce = v
 					hasR = true
 				} else if k == b's' {
+					if hasS {
+						return .Err(PgError.Client("scram: duplicate salt (s=) in server-first-message"))
+					}
 					saltB64 = v
 					hasS = true
 				} else if k == b'i' {
+					if hasI {
+						return .Err(PgError.Client("scram: duplicate iteration count (i=) in server-first-message"))
+					}
 					iterStr = v
 					hasI = true
 				}
@@ -427,6 +441,9 @@ def ScramClient {
 			return .Err(PgError.Client("scram: iteration count out of safe bounds (1.." + MAX_SCRAM_ITERATIONS.ToString() + ")"))
 		}
 		let salt = try Base64DecodeBytes(saltB64)
+		if salt.Len() == 0 {
+			return .Err(PgError.Client("scram: empty salt in server-first-message"))
+		}
 
 		let saltedPassword = try Pbkdf2HmacSha256(StringToBytes(self.password), salt, iterations, 32)
 		let clientKey = HmacSha256Bytes(saltedPassword, StringToBytes("Client Key"))

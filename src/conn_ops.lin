@@ -400,21 +400,36 @@ def PgConn {
 
 	/// Writes a tagged PostgreSQL v3 frame via zero-copy vectored I/O (`writev` on plain TCP).
 	pub fun WriteTaggedFrameVectored(var self, tag: U8, body: Slice[U8]) -> Unit ! PgError {
+		if self.closed {
+			return .Err(PgError.Client("postgres: connection is closed"))
+		}
 		let msgLen = 4 + body.Len()
+		if msgLen > 0x7FFFFFFF {
+			return .Err(PgError.Client("postgres: tagged frame length exceeds wire maximum"))
+		}
 		let hdr: Array[U8, 5] = [
 			tag, ((msgLen >> 24) & 0xFF) as U8, ((msgLen >> 16) & 0xFF) as U8,
 			((msgLen >> 8) & 0xFF) as U8, (msgLen & 0xFF) as U8,
 		]
 		match self.stream.WritePair(hdr.AsSlice(), body) {
 			.Ok(_) => .Ok(.())
-			.Err(e) => .Err(PgError.Client("postgres: vectored tcp send failed: " + e.ToString()))
+			.Err(e) => {
+				self.ForceClose()
+				.Err(PgError.Client("postgres: vectored tcp send failed: " + e.ToString()))
+			}
 		}
 	}
 
 	fun RunSimpleQuery(var self, sql: String, collectRows: Bool) -> QueryResult ! PgError {
 		try ValidatePgCString(sql, "sql")
+		if self.closed {
+			return .Err(PgError.Client("postgres: connection is closed"))
+		}
 		if sql.Len() >= 256 {
 			let msgLen = 4 + sql.Len() + 1
+			if msgLen > 0x7FFFFFFF {
+				return .Err(PgError.Client("postgres: query length exceeds wire maximum"))
+			}
 			let hdr: Array[U8, 5] = [
 				b'Q', ((msgLen >> 24) & 0xFF) as U8, ((msgLen >> 16) & 0xFF) as U8,
 				((msgLen >> 8) & 0xFF) as U8, (msgLen & 0xFF) as U8,
@@ -423,7 +438,10 @@ def PgConn {
 			let bufs: Array[Slice[U8], 3] = [hdr.AsSlice(), sql.Bytes(), nul.AsSlice()]
 			match self.stream.WriteVectored(bufs[0..3]) {
 				.Ok(_) => {}
-				.Err(e) => return .Err(PgError.Client("postgres: vectored tcp send failed: " + e.ToString()))
+				.Err(e) => {
+					self.ForceClose()
+					return .Err(PgError.Client("postgres: vectored tcp send failed: " + e.ToString()))
+				}
 			}
 		} else {
 			try self.WriteWire(EncodeQuery(sql))

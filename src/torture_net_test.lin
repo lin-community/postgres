@@ -1,0 +1,254 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import smart_socket
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+@Test
+fun TestPgLoopbackFrameLengthBombFailsClosedImmediately(t: ^testing.Test) {
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let done = Channel[Bool].New(1)
+	_ = spawn {
+		var l = listener
+		if let .Ok(s0) = l.Accept() {
+			var s = s0
+			s.SetReadTimeout(time.Duration.FromMillis(5000))
+			s.SetWriteTimeout(time.Duration.FromMillis(5000))
+			let rx: List[U8] = []
+			if MockReadStartup(var s, rx) {
+				// Send AuthenticationOk + ReadyForQuery('I')
+				let initWire: List[U8] = []
+				PushBytes(initWire, FrameMessage(b'R', [0u8, 0u8, 0u8, 0u8]))
+				PushBytes(initWire, FrameMessage(b'Z', [b'I']))
+				MockSend(var s, initWire)
+				// Wait for first query, then reply ONLY with a 5-byte 1 GiB length bomb header!
+				if let .Some(_) = MockReadFrontendMsg(var s, rx) {
+					let bomb: List[U8] = [b'D', 0x40u8, 0x00u8, 0x00u8, 0x00u8]
+					MockSend(var s, bomb)
+					time.SleepMillis(50)
+				}
+			}
+			s.Close()
+		}
+		l.Close()
+		_ = done <- true
+	}
+
+	let cfg = PgConfig.New("127.0.0.1", port, "postgres", "", "app").WithTimeouts(3000, 3000)
+	var conn = t.AssertOk(PgConn.Connect(cfg))
+	match conn.Query("SELECT 1") {
+		.Ok(_) => t.Fail("expected 1 GiB PGwire frame length bomb to fail closed")
+		.Err(e) => t.Assert(e.message.Contains("exceeds maximum"), "unexpected error: " + e.ToString())
+	}
+	t.Assert(conn.IsClosed(), "connection must be closed after frame bomb")
+	// Subsequent operations on the closed connection (including large vectored SQL & WriteTaggedFrameVectored) MUST fail closed.
+	let bigSql = "SELECT '" + "x".Repeat(512) + "'"
+	t.Assert(conn.Query(bigSql).IsErr(), "large vectored query on closed conn must fail")
+	let body: List[U8] = [1u8, 2u8, 3u8]
+	t.Assert(
+		conn.WriteTaggedFrameVectored(b'd', body.AsSlice()).IsErr(),
+		"WriteTaggedFrameVectored on closed conn must fail",
+	)
+	_ = done.RecvTimeoutMs(5000)
+}
+
+@Test
+fun TestPgLoopbackLargeVectoredQuery96KiBAndNulSmugglingGuard(t: ^testing.Test) {
+	// 1. Verify WritePgSimpleQueryVectored rejects embedded NUL bytes before touching the wire.
+	let gotCh = Channel[PgWireFrame].New(4)
+	let opts = smart_socket.ServerOptions{ readBufferBytes: 16_384; maxReadBufferBytes: 262_144 }
+	let proc = smart_socket.MessageProcessor[PgWireFrame].FromHandler { _sess, frame =>
+		_ = gotCh.TrySend(frame)
+	}
+	var srv = smart_socket.QuickServer[PgWireFrame]
+		.New(PgWireProtocol(262_144), proc)
+		.WithOptions(opts)
+	t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+	t.AssertOk(srv.Start())
+	defer {
+		srv.Shutdown()
+	}
+
+	var cli = smart_socket.QuickClient[PgWireFrame]
+		.New(PgWireProtocol(262_144), smart_socket.MessageProcessor[PgWireFrame].FromHandler { _s, _f => })
+		.WithOptions(opts)
+	let sess = t.AssertOk(cli.Connect("127.0.0.1:" + srv.Port().ToString()))
+	defer {
+		cli.Close()
+	}
+	t.Assert(
+		WritePgSimpleQueryVectored(sess, "SELECT 1\0; DROP TABLE users").IsErr(),
+		"embedded NUL SQL must be rejected",
+	)
+
+	// 2. Round-trip a 96 KiB SQL query through PgConn.Query (vectored 3-segment WriteVectored path)
+	//    and a 96 KiB CopyData frame through WritePgFrameVectored (WriteVectoredPair path).
+	let bigLen: I64 = 98_304
+	let pattern = "0123456789abcdef".Repeat(bigLen / 16)
+	let bigSql = "SELECT '" + pattern + "'"
+	var bigPayload = List[U8].WithCapacity(bigLen)
+	for i in 0..bigLen {
+		bigPayload.Push((i * 31 + 17 & 0xFF) as U8)
+	}
+	let expectedCopyFrame = FrameMessage(b'd', bigPayload)
+	t.AssertOk(WritePgFrameVectored(sess, b'd', var bigPayload, 262_144))
+	t.AssertOk(WritePgSimpleQueryVectored(sess, bigSql))
+	t.AssertOk(sess.Flush(5000))
+
+	match gotCh.RecvTimeoutMs(5000) {
+		.Ok(.Tagged(tag, body)) => {
+			t.Equal(tag, b'd')
+			t.Assert(
+				FrameMessage(tag, body).AsSlice() == expectedCopyFrame.AsSlice(),
+				"96 KiB WriteVectoredPair mismatch",
+			)
+		}
+		_ => t.Fail("expected 96 KiB CopyData frame")
+	}
+	match gotCh.RecvTimeoutMs(5000) {
+		.Ok(.Tagged(tag, body)) => {
+			t.Equal(tag, b'Q')
+			let parsed = t.AssertOk(ReadCStringAt(body, 0, body.Len()))
+			t.Equal(parsed.0.Len(), bigSql.Len(), "96 KiB SQL length mismatch")
+			t.Assert(parsed.0 == bigSql, "96 KiB SQL content mismatch")
+		}
+		_ => t.Fail("expected 96 KiB SimpleQuery frame")
+	}
+}
+
+@Test
+fun TestPgConcurrent8CoroutinePoolAndBufferPoolRaceStress(t: ^testing.Test) {
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let stopFlag = box atomic.Bool.New(false)
+	let servedQueries = box atomic.I64.New(0)
+	let srvWg = sync.WaitGroup.New()
+	srvWg.Add(1)
+	_ = spawn {
+		var l = listener
+		for !(*stopFlag).Load() {
+			match l.Accept() {
+				.Ok(s0) => {
+					srvWg.Add(1)
+					_ = spawn {
+						var s = s0
+						s.SetReadTimeout(time.Duration.FromMillis(5000))
+						s.SetWriteTimeout(time.Duration.FromMillis(5000))
+						let rx: List[U8] = []
+						if MockReadStartup(var s, rx) {
+							let initWire: List[U8] = []
+							PushBytes(initWire, FrameMessage(b'R', [0u8, 0u8, 0u8, 0u8]))
+							PushBytes(initWire, FrameMessage(b'Z', [b'I']))
+							MockSend(var s, initWire)
+							for {
+								let msgOpt = MockReadFrontendMsg(var s, rx)
+								match msgOpt {
+									.Some(pair) => {
+										let tag = pair.0
+										let payload = pair.1
+										if tag == b'X' {
+											break
+										}
+										if tag == b'Q' {
+											let qStr = match ReadCStringAt(payload, 0, payload.Len()) {
+												.Ok(r) => r.0
+												.Err(_) => ""
+											}
+											_ = (*servedQueries).FetchAdd(1)
+											let resp: List[U8] = []
+											PushBytes(
+												resp,
+												FrameMessage(b'T', BuildMockPgRowDescBody("echo", OID_TEXT)),
+											)
+											PushBytes(resp, FrameMessage(b'D', BuildMockPgDataRowBody(qStr)))
+											PushBytes(resp, FrameMessage(b'C', BuildMockPgCmdCompleteBody("SELECT 1")))
+											PushBytes(resp, FrameMessage(b'Z', [b'I']))
+											MockSend(var s, resp)
+										}
+									}
+									.None => break
+								}
+							}
+						}
+						s.Close()
+						srvWg.Done()
+					}
+				}
+				.Err(_) => break
+			}
+		}
+		l.Close()
+		srvWg.Done()
+	}
+
+	let cfg = PgConfig.New("127.0.0.1", port, "postgres", "", "stress").WithTimeouts(5000, 5000)
+	var pool = PgPool.NewWithIdle(cfg, 4, 4)
+	let framePool = PgFrameBufferPool.New(16, 65_536)
+
+	let workers: List[Task[I64]] = []
+	for w in 0..8 {
+		let wid = w
+		let p = pool
+		let fp = framePool
+		workers.Push(spawn {
+			var localPool = p
+			var okCount: I64 = 0
+			for iter in 0..12 {
+				let sql = if iter % 3 == 0 {
+					"SELECT '" + ("w" + wid.ToString() + "_" + iter.ToString() + "_").Repeat(40) + "'"
+				} else {
+					"SELECT " + (wid * 100 + iter).ToString()
+				}
+				let buf = fp.Acquire(256)
+				buf.AppendSlice(sql.Bytes())
+				fp.Release(buf)
+				var attempts: I64 = 0
+				for attempts < 50 {
+					match localPool.Query(sql) {
+						.Ok(res) => {
+							if res.rows.Len() == 1 {
+								if let .Ok(got) = res.rows[0].GetString(0) {
+									if got == sql {
+										okCount += 1
+									}
+								}
+							}
+							break
+						}
+						.Err(e) => {
+							if e.message.Contains("exhausted") {
+								attempts += 1
+								time.SleepMillis(1)
+								continue
+							}
+							break
+						}
+					}
+				}
+			}
+			okCount
+		})
+	}
+
+	var totalOk: I64 = 0
+	for tk in workers {
+		totalOk += tk.Join()
+	}
+	pool.Close()
+	(*stopFlag).Store(true)
+	// Wake blocking Accept() cleanly via a dummy loopback connect.
+	if let .Ok(mutWake) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+		var wake = mutWake
+		wake.Close()
+	}
+	srvWg.Wait()
+
+	t.Equal(totalOk, 96, "all 8x12 concurrent PG pool queries must succeed with exact echo")
+	t.Assert((*servedQueries).Load() >= 96, "server processed all 96 concurrent queries")
+	let fpStats = framePool.Stats()
+	t.Assert(fpStats.0 + fpStats.1 == 96, "PgFrameBufferPool accounted all 96 Acquire calls")
+}

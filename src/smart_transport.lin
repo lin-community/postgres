@@ -403,6 +403,9 @@ pub fun WritePgFrameVectored(
 /// Sends a PostgreSQL Simple Query (`'Q'`) using a zero-copy 3-segment vectored write
 /// (`[5B header, sql bytes, 0x00 terminator]`) without copying the SQL payload.
 pub fun WritePgSimpleQueryVectored(session: smart_socket.Session, sql: String) -> Unit ! smart_socket.SocketError {
+	if HasEmbeddedNul(sql) {
+		return .Err(smart_socket.SocketError.New(.Protocol, "postgres: sql must not contain embedded NUL bytes"))
+	}
 	let sqlLen = sql.Len()
 	let msgLen = 4 + sqlLen + 1
 	if msgLen > MAX_BACKEND_MESSAGE_LEN {

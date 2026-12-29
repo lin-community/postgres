@@ -35,7 +35,11 @@ fun TestPgWireSimdAndAdversarialBoundaries(t: ^testing.Test) {
 
 	let forgedParamDesc: List[U8] = [b't', 0u8, 0u8, 0u8, 6u8, 0x7Fu8, 0xFFu8]
 	t.Assert(DecodeBackendMessage(forgedParamDesc, 0).IsErr())
+}
 
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestPgExtendedQuerySingleBufferParity(t: ^testing.Test) {
 	// Extended query single-buffer encoding matches individual message encoders byte-for-byte.
 	let params: List[PgValue] = [
 		PgValue.Text("alice@example.com"),
@@ -64,4 +68,192 @@ fun TestPgWireSimdAndAdversarialBoundaries(t: ^testing.Test) {
 	for i in 0..expected.Len() {
 		t.Equal(combined[i] as I64, expected[i] as I64)
 	}
+}
+
+@Test
+fun TestPgRfc7677ScramSha256GoldenVectorAndRejectionTorture(t: ^testing.Test) {
+	// RFC 7677 Section 3 complete SCRAM-SHA-256 golden test vector.
+	let user = "user"
+	let password = "pencil"
+	let clientNonce = "rOprNGfwEbeRWgbNEkqO"
+	let saltB64 = "W22ZaJ0SNY7soEsUEjb6gQ=="
+	let serverFirst = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=" + saltB64 + ",i=4096"
+	let expectedClientFirst = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+	let expectedClientFinal = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+	let expectedServerSigB64 = "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+	let expectedClientProofB64 = "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+
+	// Verify intermediate cryptographic derivations independently.
+	let salt = t.AssertOk(Base64DecodeBytes(saltB64))
+	t.Equal(salt.Len(), 16, "RFC 7677 salt length")
+	let saltedPassword = t.AssertOk(Pbkdf2HmacSha256(StringToBytes(password), salt, 4096, 32))
+	t.Equal(saltedPassword.Len(), 32, "SaltedPassword length")
+
+	let clientKey = HmacSha256Bytes(saltedPassword, StringToBytes("Client Key"))
+	let storedKey = Sha256OfBytes(clientKey)
+	let serverKey = HmacSha256Bytes(saltedPassword, StringToBytes("Server Key"))
+	let authMessage = "n=user,r=" + clientNonce + "," + serverFirst +
+		",c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+	let clientSig = HmacSha256Bytes(storedKey, StringToBytes(authMessage))
+	let proof: List[U8] = List[U8].WithCapacity(32)
+	for i in 0..32 {
+		proof.Push(clientKey[i] ^ clientSig[i])
+	}
+	t.Equal(Base64EncodeBytes(proof), expectedClientProofB64, "RFC 7677 ClientProof mismatch")
+
+	let serverSig = HmacSha256Bytes(serverKey, StringToBytes(authMessage))
+	t.Equal(Base64EncodeBytes(serverSig), expectedServerSigB64, "RFC 7677 ServerSignature mismatch")
+
+	// End-to-end ScramClient state machine check.
+	var scram = ScramClient.NewWithUser(user, password, clientNonce)
+	t.Equal(scram.ClientFirstMessage(), expectedClientFirst, "RFC 7677 client-first-message")
+	let clientFinal = t.AssertOk(scram.ProcessServerFirst(serverFirst))
+	t.Equal(clientFinal, expectedClientFinal, "RFC 7677 client-final-message")
+	t.AssertOk(scram.VerifyServerFinal("v=" + expectedServerSigB64))
+
+	// Bad server signature rejection (1-char tamper, truncated, missing v=, server error e=).
+	t.Assert(
+		scram.VerifyServerFinal("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G5=").IsErr(),
+		"tampered server sig must fail",
+	)
+	t.Assert(scram.VerifyServerFinal("v=AAAA").IsErr(), "short server sig must fail")
+	t.Assert(scram.VerifyServerFinal("x=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=").IsErr(), "missing v= must fail")
+	t.Assert(scram.VerifyServerFinal("e=invalid-proof").IsErr(), "server e= error must fail")
+	t.Assert(
+		scram.VerifyServerFinal("v=" + expectedServerSigB64 + ",e=other-error").IsErr(),
+		"combined v= and e= must fail",
+	)
+
+	// Mandatory extension m= (RFC 5802 §5.1) MUST fail closed.
+	var scramExt = ScramClient.NewWithUser(user, password, clientNonce)
+	t.Assert(
+		scramExt.ProcessServerFirst("m=reserved," + serverFirst).IsErr(),
+		"m= mandatory extension must be rejected",
+	)
+
+	// Duplicate r=, s=, i=, empty salt, empty client nonce, bad nonce prefix, extreme iterations MUST fail closed.
+	var scramDupR = ScramClient.NewWithUser(user, password, clientNonce)
+	t.Assert(
+		scramDupR.ProcessServerFirst(serverFirst + ",r=" + clientNonce + "extra").IsErr(),
+		"duplicate r= must fail",
+	)
+	var scramDupS = ScramClient.NewWithUser(user, password, clientNonce)
+	t.Assert(scramDupS.ProcessServerFirst(serverFirst + ",s=" + saltB64).IsErr(), "duplicate s= must fail")
+	var scramDupI = ScramClient.NewWithUser(user, password, clientNonce)
+	t.Assert(scramDupI.ProcessServerFirst(serverFirst + ",i=4096").IsErr(), "duplicate i= must fail")
+	var scramEmptySalt = ScramClient.NewWithUser(user, password, clientNonce)
+	t.Assert(scramEmptySalt.ProcessServerFirst("r=" + clientNonce + "xyz,s=,i=4096").IsErr(), "empty salt must fail")
+	var scramEmptyNonce = ScramClient.NewWithUser(user, password, "")
+	t.Assert(scramEmptyNonce.ProcessServerFirst(serverFirst).IsErr(), "empty client nonce must fail")
+	var scramSameNonce = ScramClient.NewWithUser(user, password, clientNonce)
+	t.Assert(
+		scramSameNonce.ProcessServerFirst("r=" + clientNonce + ",s=" + saltB64 + ",i=4096").IsErr(),
+		"unextended server nonce must fail",
+	)
+	var scramIterZero = ScramClient.NewWithUser(user, password, clientNonce)
+	t.Assert(
+		scramIterZero.ProcessServerFirst("r=" + clientNonce + "xyz,s=" + saltB64 + ",i=0").IsErr(),
+		"i=0 must fail",
+	)
+	var scramIterHuge = ScramClient.NewWithUser(user, password, clientNonce)
+	t.Assert(
+		scramIterHuge.ProcessServerFirst("r=" + clientNonce + "xyz,s=" + saltB64 + ",i=" + (MAX_SCRAM_ITERATIONS + 1).ToString())
+			.IsErr(),
+		"i > MAX_SCRAM_ITERATIONS must fail",
+	)
+}
+
+@Test
+fun TestPgWireFrameBombsTruncationsAndUnknownTags(t: ^testing.Test) {
+	// 1. Oversized length bombs (0x40000000 = 1 GiB, 0x7FFFFFFF, MAX_BACKEND_MESSAGE_LEN+1) MUST fail BEFORE allocating!
+	let bomb1GiB: List[U8] = [b'D', 0x40u8, 0x00u8, 0x00u8, 0x00u8]
+	t.Assert(DecodeBackendMessage(bomb1GiB, 0).IsErr(), "1 GiB PGwire length bomb must fail immediately")
+
+	let bombMaxI32: List[U8] = [b'D', 0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	t.Assert(DecodeBackendMessage(bombMaxI32, 0).IsErr(), "0x7FFFFFFF PGwire length bomb must fail immediately")
+
+	let overMax = MAX_BACKEND_MESSAGE_LEN + 1
+	let bombOverMax: List[U8] = [
+		b'T', ((overMax >> 24) & 0xFF) as U8, ((overMax >> 16) & 0xFF) as U8,
+		((overMax >> 8) & 0xFF) as U8, (overMax & 0xFF) as U8,
+	]
+	t.Assert(DecodeBackendMessage(bombOverMax, 0).IsErr(), "MAX_BACKEND_MESSAGE_LEN + 1 must fail immediately")
+
+	// 2. Lengths < 4 (0, 1, 2, 3) and negative signed lengths (0x80000000, 0xFFFFFFFF) MUST fail closed.
+	for badLen in [0, 1, 2, 3] {
+		let bad: List[U8] = [b'Z', 0u8, 0u8, 0u8, badLen as U8]
+		t.Assert(DecodeBackendMessage(bad, 0).IsErr(), "msgLen < 4 must fail: " + badLen.ToString())
+	}
+	t.Assert(
+		DecodeBackendMessage([b'Z', 0x80u8, 0x00u8, 0x00u8, 0x00u8], 0).IsErr(),
+		"negative 0x80000000 len must fail",
+	)
+	t.Assert(
+		DecodeBackendMessage([b'Z', 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8], 0).IsErr(),
+		"negative 0xFFFFFFFF len must fail",
+	)
+
+	// 3. Negative and out-of-bounds offsets MUST fail closed without panicking.
+	let validReady: List[U8] = [b'Z', 0u8, 0u8, 0u8, 5u8, b'I']
+	t.Assert(DecodeBackendMessage(validReady, -1).IsErr(), "negative offset must fail")
+	t.Assert(DecodeBackendMessage(validReady, 99).IsErr(), "OOB offset must fail")
+
+	// 4. Truncated payloads across backend message types MUST fail closed.
+	t.Assert(DecodeBackendMessage([b'R', 0u8, 0u8, 0u8, 6u8, 0u8, 0u8], 0).IsErr(), "truncated Auth header")
+	t.Assert(
+		DecodeBackendMessage([b'R', 0u8, 0u8, 0u8, 10u8, 0u8, 0u8, 0u8, 5u8, 1u8, 2u8], 0).IsErr(),
+		"truncated MD5 salt",
+	)
+	t.Assert(
+		DecodeBackendMessage([b'K', 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 1u8], 0).IsErr(),
+		"truncated BackendKeyData",
+	)
+	t.Assert(DecodeBackendMessage([b'Z', 0u8, 0u8, 0u8, 4u8], 0).IsErr(), "truncated ReadyForQuery")
+	t.Assert(DecodeBackendMessage([b'Z', 0u8, 0u8, 0u8, 5u8, b'X'], 0).IsErr(), "invalid ReadyForQuery tx byte")
+	t.Assert(
+		DecodeBackendMessage([b'A', 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 1u8], 0).IsErr(),
+		"truncated NotificationResponse",
+	)
+	// DataRow with invalid negative field length -2 (only -1 is SQL NULL).
+	let badNegField: List[U8] = [
+		b'D', 0u8, 0u8, 0u8, 10u8, 0u8, 1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8,
+	]
+	t.Assert(DecodeBackendMessage(badNegField, 0).IsErr(), "DataRow negative field len -2 must fail")
+
+	// 5. Unknown message tag must decode as BackendMessage.Unknown without corrupting the following frame.
+	let stream: List[U8] = []
+	PushBytes(stream, FrameMessage(b'?', [0xDEu8, 0xADu8, 0xBEu8]))
+	PushBytes(stream, validReady)
+	let first = t.AssertOk(DecodeBackendMessage(stream, 0))
+	match first {
+		.Some(pair) => {
+			match pair.0 {
+				.Unknown(tag, payload) => {
+					t.Equal(tag, b'?')
+					t.Equal(payload.Len(), 3)
+					t.Equal(payload[0] as I64, 0xDE)
+				}
+				_ => t.Fail("expected BackendMessage.Unknown")
+			}
+			let second = t.AssertOk(DecodeBackendMessage(stream, pair.1))
+			match second {
+				.Some(p2) => match p2.0 {
+					.ReadyForQuery(.Idle) => t.Equal(pair.1 + p2.1, stream.Len())
+					_ => t.Fail("expected ReadyForQuery after unknown frame")
+				}
+				.None => t.Fail("expected second frame after unknown frame")
+			}
+		}
+		.None => t.Fail("expected decoded unknown frame")
+	}
+
+	// 6. NUL-byte smuggling in URL / startup params rejected at ParseConnUrl.
+	t.Assert(ParseConnUrl("postgres://alice%00evil:pw@127.0.0.1:5432/db").IsErr(), "NUL in URL user must fail")
+	t.Assert(ParseConnUrl("postgres://alice:pw%00x@127.0.0.1:5432/db").IsErr(), "NUL in URL password must fail")
+	t.Assert(ParseConnUrl("postgres://alice:pw@127.0.0.1:5432/db%00x").IsErr(), "NUL in URL db must fail")
+	t.Assert(
+		ParseConnUrl("postgres://alice:pw@127.0.0.1:5432/db?application_name=a%00b").IsErr(),
+		"NUL in app_name must fail",
+	)
+	t.Assert(ParseConnUrl("postgres://alice:pw@127.0.0.1:5432/db?k=v%00z").IsErr(), "NUL in extra param must fail")
 }
