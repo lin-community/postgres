@@ -1,0 +1,380 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+@Test
+fun TestSecurityMalformedFramesAndTruncatedBodies(t: ^testing.Test) {
+	// 1. Lengths < 4 (0, 1, 2, 3) and negative signed 32-bit lengths must fail closed on both decoders.
+	let spans = List[FieldSpan].WithCapacity(4)
+	for badLen in [0, 1, 2, 3] {
+		let f: List[U8] = [b'D', 0u8, 0u8, 0u8, badLen as U8]
+		t.Assert(DecodeBackendMessage(f, 0).IsErr(), "DecodeBackendMessage must reject len=" + badLen.ToString())
+		t.Assert(
+			DecodeDataRowSpansInto(f.AsSlice(), 0, spans).IsErr(),
+			"DecodeDataRowSpansInto must reject len=" + badLen.ToString(),
+		)
+	}
+	for negHdr in [
+		[b'D', 0x80u8, 0x00u8, 0x00u8, 0x00u8],
+		[b'D', 0xFFu8, 0xFFu8, 0xFFu8, 0xFCu8],
+		[b'D', 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+	] {
+		t.Assert(DecodeBackendMessage(negHdr, 0).IsErr(), "negative frame length must fail")
+		t.Assert(DecodeDataRowSpansInto(negHdr.AsSlice(), 0, spans).IsErr(), "negative spans length must fail")
+	}
+
+	// 2. Oversized lengths (> MAX_BACKEND_MESSAGE_LEN) must fail immediately without body allocation.
+	let over = MAX_BACKEND_MESSAGE_LEN + 1
+	let overFrame: List[U8] = [
+		b'D', ((over >> 24) & 0xFF) as U8, ((over >> 16) & 0xFF) as U8, ((over >> 8) & 0xFF) as U8,
+		(over & 0xFF) as U8,
+	]
+	match DecodeBackendMessage(overFrame, 0) {
+		.Err(e) => t.Assert(e.message.Contains("exceeds maximum"), "expected max len error: " + e.ToString())
+		_ => t.Fail("expected oversized frame rejection")
+	}
+	t.Assert(DecodeDataRowSpansInto(overFrame.AsSlice(), 0, spans).IsErr(), "oversized spans frame must fail")
+
+	// 3. Partial headers (< 5 bytes) and truncated bodies return .Ok(.None) cleanly (incomplete frame).
+	let completeReady = MakeReadyForQueryFrame(b'I')
+	for cut in 0..completeReady.Len() {
+		let prefix = SliceByteList(completeReady, 0, cut)
+		let res = t.AssertOk(DecodeBackendMessage(prefix, 0))
+		t.Assert(res.IsNone(), "partial ReadyForQuery prefix cut=" + cut.ToString() + " must return None")
+	}
+	let validDataRow = MakeDataRowFrame([.Some(StringToBytes("hello")), .None])
+	for cut in 0..validDataRow.Len() {
+		let prefix = SliceByteList(validDataRow, 0, cut)
+		t.Assert(t.AssertOk(DecodeBackendMessage(prefix, 0)).IsNone(), "partial DataRow must return None")
+		t.Assert(
+			t.AssertOk(DecodeDataRowSpansInto(prefix.AsSlice(), 0, spans)).IsNone(),
+			"partial DataRow spans must return None",
+		)
+	}
+}
+
+@Test
+fun TestSecurityErrorResponseSqlstateAndSeverityParsing(t: ^testing.Test) {
+	// 1. Full ErrorResponse with all standard PG error fields + unknown field skipped cleanly.
+	let body: List[U8] = []
+	body.Push(b'S')
+	PushCString(body, "ERROR")
+	body.Push(b'V')
+	PushCString(body, "ERROR")
+	body.Push(b'C')
+	PushCString(body, "23505")
+	body.Push(b'M')
+	PushCString(body, #"duplicate key value violates unique constraint "users_pkey""#)
+	body.Push(b'D')
+	PushCString(body, "Key (id)=(42) already exists.")
+	body.Push(b'H')
+	PushCString(body, "Use ON CONFLICT DO NOTHING.")
+	body.Push(b'P')
+	PushCString(body, "19")
+	body.Push(b'W')
+	PushCString(body, #"SQL statement "INSERT INTO users""#)
+	body.Push(b's')
+	PushCString(body, "public")
+	body.Push(b't')
+	PushCString(body, "users")
+	body.Push(b'c')
+	PushCString(body, "id")
+	body.Push(b'd')
+	PushCString(body, "int8")
+	body.Push(b'n')
+	PushCString(body, "users_pkey")
+	body.Push(b'q') // Unknown field code must be ignored safely
+	PushCString(body, "internal query")
+	body.Push(0u8)
+
+	let frame = MakeBackendFrame(b'E', body)
+	let decoded = t.AssertOk(DecodeBackendMessage(frame, 0))
+	match decoded {
+		.Some(pair) => {
+			t.Equal(pair.1, frame.Len())
+			match pair.0 {
+				.ErrorResponse(err) => {
+					t.Assert(err.isServerError)
+					t.Equal(err.severity, "ERROR")
+					t.Equal(err.severityNonLocalized, "ERROR")
+					t.Equal(err.code, "23505")
+					t.Assert(err.IsUniqueViolation())
+					t.Assert(!err.IsForeignKeyViolation())
+					t.Assert(!err.IsNotNullViolation())
+					t.Assert(!err.IsCheckViolation())
+					t.Assert(!err.IsSerializationFailure())
+					t.Assert(!err.IsDeadlockDetected())
+					t.Equal(err.detail, "Key (id)=(42) already exists.")
+					t.Equal(err.hint, "Use ON CONFLICT DO NOTHING.")
+					t.Equal(err.position, "19")
+					t.Equal(err.where, #"SQL statement "INSERT INTO users""#)
+					t.Equal(err.schema, "public")
+					t.Equal(err.table, "users")
+					t.Equal(err.column, "id")
+					t.Equal(err.dataType, "int8")
+					t.Equal(err.constraint, "users_pkey")
+					let formatted = err.ToString()
+					t.Assert(formatted.Contains("23505"))
+					t.Assert(formatted.Contains("ERROR"))
+					t.Assert(formatted.Contains("duplicate key"))
+				}
+				_ => t.Fail("expected ErrorResponse")
+			}
+		}
+		.None => t.Fail("expected decoded ErrorResponse")
+	}
+
+	// 2. Verify SQLSTATE helper classification for FATAL / constraint / concurrency codes.
+	let fkErr = PgError.Server("ERROR", "23503", "fk failed", "", "")
+	t.Assert(fkErr.IsForeignKeyViolation())
+	let nnErr = PgError.Server("ERROR", "23502", "not null failed", "", "")
+	t.Assert(nnErr.IsNotNullViolation())
+	let chkErr = PgError.Server("ERROR", "23514", "check failed", "", "")
+	t.Assert(chkErr.IsCheckViolation())
+	let serErr = PgError.Server("ERROR", "40001", "could not serialize access", "", "")
+	t.Assert(serErr.IsSerializationFailure())
+	let dlErr = PgError.Server("ERROR", "40P01", "deadlock detected", "", "")
+	t.Assert(dlErr.IsDeadlockDetected())
+
+	// 3. Malformed ErrorResponse / NoticeResponse with unterminated field C-string must fail closed.
+	let unterminatedErr = MakeBackendFrame(b'E', [b'M', b'b', b'a', b'd'])
+	t.Assert(DecodeBackendMessage(unterminatedErr, 0).IsErr(), "unterminated ErrorResponse must fail")
+	let unterminatedNotice = MakeBackendFrame(b'N', [b'S', b'N', b'O', b'T', b'I', b'C', b'E'])
+	t.Assert(DecodeBackendMessage(unterminatedNotice, 0).IsErr(), "unterminated NoticeResponse must fail")
+}
+
+@Test
+fun TestSecurityScramSha256InvalidChallengesAndSignatures(t: ^testing.Test) {
+	let clientNonce = "cNonceSecTest123456"
+	let saltB64 = "W22ZaJ0SNY7soEsUEjb6gQ=="
+	let validServerFirst = "r=" + clientNonce + "srvExt9876,s=" + saltB64 + ",i=4096"
+
+	// 1. VerifyServerFinal before ProcessServerFirst must fail closed.
+	let uninit = ScramClient.New("secret", clientNonce)
+	t.Assert(uninit.VerifyServerFinal("v=AAAA").IsErr(), "VerifyServerFinal before ProcessServerFirst must fail")
+
+	// 2. Malformed server-first challenges must all be rejected cleanly.
+	let badServerFirsts: List[String] = [
+		"",
+		"garbage-no-fields",
+		"s=" + saltB64 + ",i=4096",
+		"r=" + clientNonce + "srv,i=4096",
+		"r=" + clientNonce + "srv,s=" + saltB64,
+		"r=wrongPrefixSrv,s=" + saltB64 + ",i=4096",
+		"r=" + clientNonce + ",s=" + saltB64 + ",i=4096",
+		"r=" + clientNonce + "srv,s=***not-base64***,i=4096",
+		"r=" + clientNonce + "srv,s=,i=4096",
+		"r=" + clientNonce + "srv,s=" + saltB64 + ",i=0",
+		"r=" + clientNonce + "srv,s=" + saltB64 + ",i=-4096",
+		"r=" + clientNonce + "srv,s=" + saltB64 + ",i=abc",
+		"r=" + clientNonce + "srv,s=" + saltB64 + ",i=99999999999999999999999",
+		"r=" + clientNonce + "srv,s=" + saltB64 + ",i=" + (MAX_SCRAM_ITERATIONS + 1).ToString(),
+		"m=ext," + validServerFirst,
+		validServerFirst + ",r=" + clientNonce + "dup",
+		validServerFirst + ",s=" + saltB64,
+		validServerFirst + ",i=4096",
+	]
+	// missing r=
+	// missing s=
+	// missing i=
+	// bad nonce prefix
+	// unextended nonce
+	// invalid base64 salt
+	// empty salt
+	// zero iterations
+	// negative iterations
+	// non-numeric iterations
+	// overflow iterations
+	// mandatory extension
+	// duplicate r=
+	// duplicate s=
+	// duplicate i=
+	for bad in badServerFirsts {
+		var c = ScramClient.New("secret", clientNonce)
+		t.Assert(c.ProcessServerFirst(bad).IsErr(), "expected SCRAM server-first rejection for: " + bad)
+	}
+
+	// 3. Valid server-first followed by tampered/malformed server-final must fail closed.
+	var scram = ScramClient.New("secret", clientNonce)
+	_ = t.AssertOk(scram.ProcessServerFirst(validServerFirst))
+	let badFinals: List[String] = [
+		"",
+		"e=invalid-proof",
+		"e=channel-bindings-dont-match",
+		"v=",
+		"v=not_valid_base64!!!",
+		"v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"x=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"v=AAAA",
+	]
+	for badFin in badFinals {
+		t.Assert(scram.VerifyServerFinal(badFin).IsErr(), "expected SCRAM server-final rejection for: " + badFin)
+	}
+}
+
+@Test
+fun TestSecurityMalformedRowDescDataRowAndParamStatus(t: ^testing.Test) {
+	// 1. Malformed RowDescription packets:
+	// - Truncated 1-byte header
+	t.Assert(DecodeBackendMessage(MakeBackendFrame(b'T', [0u8]), 0).IsErr(), "1-byte RowDescription header")
+	// - Negative column count (-1 = 0xFFFF)
+	t.Assert(DecodeBackendMessage(MakeBackendFrame(b'T', [0xFFu8, 0xFFu8]), 0).IsErr(), "negative RowDesc col count")
+	// - Unterminated column name
+	t.Assert(
+		DecodeBackendMessage(MakeBackendFrame(b'T', [0u8, 1u8, b'i', b'd']), 0).IsErr(),
+		"unterminated RowDesc col name",
+	)
+	// - Column descriptor truncated (only 17 bytes instead of required 18 after NUL)
+	let truncColDesc: List[U8] = [0u8, 1u8, b'x', 0u8]
+	for _ in 0..17 {
+		truncColDesc.Push(0u8)
+	}
+	t.Assert(DecodeBackendMessage(MakeBackendFrame(b'T', truncColDesc), 0).IsErr(), "17-byte truncated RowDesc")
+
+	// 2. Malformed DataRow packets (both DecodeBackendMessage and DecodeDataRowSpansInto):
+	let spans = List[FieldSpan].WithCapacity(4)
+	let badDataRows: List[List[U8]] = [
+		MakeBackendFrame(b'D', [0u8]),
+		MakeBackendFrame(b'D', [0xFFu8, 0xFFu8]),
+		MakeBackendFrame(b'D', [0u8, 1u8, 0u8, 0u8]),
+		MakeBackendFrame(b'D', [0u8, 1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8]),
+		MakeBackendFrame(b'D', [0u8, 1u8, 0u8, 0u8, 0u8, 10u8, b'a', b'b', b'c']),
+		MakeBackendFrame(b'D', [0x01u8, 0x00u8, 0u8, 0u8, 0u8, 0u8]),
+	]
+	// truncated 1-byte header
+	// negative col count
+	// truncated 2-byte field len
+	// negative field len -2
+	// field len 10 > 3 bytes left
+	// forged 256 cols in 4 bytes
+	for badRow in badDataRows {
+		t.Assert(DecodeBackendMessage(badRow, 0).IsErr(), "malformed DataRow must fail DecodeBackendMessage")
+		t.Assert(
+			DecodeDataRowSpansInto(badRow.AsSlice(), 0, spans).IsErr(),
+			"malformed DataRow must fail DecodeDataRowSpansInto",
+		)
+	}
+
+	// 3. Malformed ParameterStatus ('S') packets:
+	t.Assert(DecodeBackendMessage(MakeBackendFrame(b'S', []), 0).IsErr(), "empty ParameterStatus")
+	t.Assert(DecodeBackendMessage(MakeBackendFrame(b'S', [b'k', b'e', b'y']), 0).IsErr(), "unterminated key")
+	t.Assert(DecodeBackendMessage(MakeBackendFrame(b'S', [b'k', 0u8]), 0).IsErr(), "missing value C-string")
+	t.Assert(
+		DecodeBackendMessage(MakeBackendFrame(b'S', [b'k', 0u8, b'v', b'a', b'l']), 0).IsErr(),
+		"unterminated value C-string",
+	)
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestSecurityLoopbackDisconnectReconnectAndPoolRecovery(t: ^testing.Test) {
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let stopFlag = box atomic.Bool.New(false)
+	let connCount = box atomic.I64.New(0)
+	let wg = sync.WaitGroup.New()
+	wg.Add(1)
+
+	_ = spawn {
+		var l = listener
+		for !(*stopFlag).Load() {
+			match l.Accept() {
+				.Ok(s0) => {
+					let cid = (*connCount).FetchAdd(1) + 1
+					wg.Add(1)
+					_ = spawn {
+						var s = s0
+						s.SetReadTimeout(time.Duration.FromMillis(5000))
+						s.SetWriteTimeout(time.Duration.FromMillis(5000))
+						let rx: List[U8] = []
+						if MockReadStartup(var s, rx) {
+							let initWire: List[U8] = []
+							PushBytes(initWire, MakeAuthOkFrame())
+							PushBytes(initWire, MakeReadyForQueryFrame(b'I'))
+							MockSend(var s, initWire)
+
+							var qIdx: I64 = 0
+							for {
+								match MockReadFrontendMsg(var s, rx) {
+									.Some(pair) => {
+										if pair.0 == b'X' {
+											break
+										}
+										if pair.0 == b'Q' {
+											qIdx += 1
+											// Connection #1 fails abruptly on query #2 (truncated frame + socket close).
+											if cid == 1 && qIdx == 2 {
+												let halfFrame: List[U8] = [b'D', 0u8, 0u8, 0u8, 32u8, 0u8, 1u8]
+												MockSend(var s, halfFrame)
+												break
+											}
+											let resp: List[U8] = []
+											PushBytes(resp, MakeRowDescriptionFrame([
+												ColumnInfo{
+													name: "conn_id"
+													tableOid: 0 as I32
+													columnAttrNum: 1 as I16
+													typeOid: OID_INT8
+													typeSize: 8 as I16
+													typeModifier: -1 as I32
+													formatCode: FORMAT_TEXT
+												},
+											]))
+											PushBytes(resp, MakeDataRowFrame([.Some(StringToBytes(cid.ToString()))]))
+											PushBytes(resp, MakeCommandCompleteFrame("SELECT 1"))
+											PushBytes(resp, MakeReadyForQueryFrame(b'I'))
+											MockSend(var s, resp)
+										}
+									}
+									.None => break
+								}
+							}
+						}
+						s.Close()
+						wg.Done()
+					}
+				}
+				.Err(_) => break
+			}
+		}
+		l.Close()
+		wg.Done()
+	}
+
+	let cfg = PgConfig.New("127.0.0.1", port, "postgres", "", "recovery").WithTimeouts(3000, 3000)
+	var pool = PgPool.NewWithIdle(cfg, 2, 2)
+
+	// Query 1 on Connection #1 succeeds and returns to idle cache.
+	let r1 = t.AssertOk(pool.Query("SELECT 1"))
+	t.Equal(t.AssertOk(r1.rows[0].GetI64(0)), 1)
+	t.Equal(pool.ActiveCount(), 0)
+	t.Equal(pool.IdleCount(), 1)
+
+	// Query 2 reuses Connection #1, hits mid-frame server disconnect -> fails cleanly and evicts dead conn.
+	t.Assert(pool.Query("SELECT 2").IsErr(), "abrupt mid-frame server disconnect must return Err")
+	t.Equal(pool.ActiveCount(), 0, "pool active count must return to 0 after failed query")
+	t.Equal(pool.IdleCount(), 0, "broken connection must be evicted from idle cache")
+
+	// Query 3 automatically dials Connection #2 and recovers cleanly.
+	let r3 = t.AssertOk(pool.Query("SELECT 3"))
+	t.Equal(t.AssertOk(r3.rows[0].GetI64(0)), 2, "pool must reconnect with fresh connection #2")
+	t.Equal(pool.ActiveCount(), 0)
+	t.Equal(pool.IdleCount(), 1)
+
+	// Query 4 reuses healthy Connection #2.
+	let r4 = t.AssertOk(pool.Query("SELECT 4"))
+	t.Equal(t.AssertOk(r4.rows[0].GetI64(0)), 2, "pool must reuse healthy connection #2")
+
+	pool.Close()
+	(*stopFlag).Store(true)
+	if let .Ok(w0) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+		var wake = w0
+		wake.Close()
+	}
+	wg.Wait()
+	t.Assert((*connCount).Load() >= 2, "server must have accepted at least 2 connections")
+}

@@ -26,35 +26,34 @@ Pure-Lin PostgreSQL v3.0 wire protocol client for the [Lin](https://github.com/l
   - Transactions (`Begin`, `Commit`, `Rollback`, `TxStatus`) and structured SQLSTATE helpers (`IsUniqueViolation`, `IsForeignKeyViolation`, `IsNotNullViolation`, `IsCheckViolation`, `IsSerializationFailure`, `IsDeadlockDetected`)
   - Bounded connection pool (`PgPool.New`, `Acquire`, `Release`, `Exec`, `Query`, `ExecParams`, `QueryParams`, `Close`) with automatic rollback of uncommitted transactions on release.
 
-## Recent Changes (`0.3.3`)
+## Recent Changes (`0.3.6`)
 
-- Replaced per-field `fixed` BE integer pinning and scalar-emulated `U8x16.EqMask` NUL scanning with zero-pin `@NoGC` big-endian helpers and `@NoGC` 64-bit SWAR NUL scanning (`HasEmbeddedNul`, `ReadCStringAt`).
-- Added zero-alloc streaming and buffer-reuse APIs: `FieldSpan`, `DecodeDataRowSpansInto` (`17.4×` faster, `825 MB/s`, `0 B/op`), `BuildExtendedQueryInto` (`0 B/op`), `EncodeQueryInto` (`0 B/op`), and `PgRow.GetFieldSlice` / `GetFieldSliceByName`.
-- Made `PgRow.GetI64`, `PgRow.GetF64`, and `PgRow.GetBool` zero-allocation on standard wire text values (`320.4 ns` combined, `0 B/op`).
-- Added per-connection reusable `writeBuf`, in-place zero-alloc `PgConn.CompactReadBuf`, and removed all 9 `box` heap allocations from `PgPool` lock paths.
+- **0.3.6**: Migrated `db_pool_adapter.lin` per-connection lock from `Channel[Bool](1)` to `Channel[Unit](1)` (`0 breaking` changes), updated lockfile dependencies (`smart_socket 0.2.10`, `sql_builder 0.1.6`), added permanent negative/security/fault-injection tests (`src/security_fault_test.lin`), and enabled `--ubsan` in CI alongside `--opt speed` and `--race` on Lin `0.22.0`.
+- **0.3.3–0.3.5**: Replaced per-field `fixed` BE integer pinning and scalar-emulated `U8x16.EqMask` NUL scanning with zero-pin `@NoGC` big-endian helpers and `@NoGC` 64-bit SWAR NUL scanning (`HasEmbeddedNul`, `ReadCStringAt`); added zero-alloc streaming/reuse APIs (`FieldSpan`, `DecodeDataRowSpansInto`, `BuildExtendedQueryInto`, `EncodeQueryInto`, `PgRow.GetFieldSlice*`); made `PgRow.GetI64`/`GetF64`/`GetBool` zero-allocation on standard wire text values; added per-connection reusable `writeBuf` and zero-alloc `CompactReadBuf`; split large modules to `<= 600L` with `7/7` `// SAFETY:` annotations.
 
 ## Performance Benchmarks
 
-Measured on Apple M6 (`aarch64-macos`), Lin `0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms` (`0.3.2` baseline vs `0.3.3`):
+Measured on Apple Silicon (`aarch64-macos`), Lin `0.22.0`, `lin bench --opt speed --time 100ms --samples 3 .`:
 
-| Benchmark | `0.3.2` Baseline | `0.3.3` After | Speedup | Throughput | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchDecodeDataRowStream` (64 rows × 5 cols) | 101.1 us | **91.0 us** | 1.11× | 52.3 MB/s | 27.9 KB | 765 |
-| `BenchDecodeDataRowStreamSpansInto` (zero-alloc) | 101.1 us | **5.8 us** | **17.43×** | **825.0 MB/s** | **0 B** | **0** |
-| `BenchEncodeExtendedQuery` | 1.5 us | **1.3 us** | 1.15× | 179.9 MB/s | 303 B | 2 |
-| `BenchEncodeExtendedQueryInto` (zero-alloc) | 1.5 us | **983.1 ns** | **1.53×** | **231.9 MB/s** | **0 B** | **0** |
-| `BenchEncodeQueryLarge64KB` | 1.5 us | **1.3 us** | 1.15× | **13.10 GB/s** | 18.5 KB | 2 |
-| `BenchDecodeDataRow64KB` | 3.4 us | **3.0 us** | 1.13× | **20.36 GB/s** | 64.1 KB | 4 |
-| `BenchPgRowGetByName` | 821.9 ns | **744.0 ns** | 1.10× | - | 48 B | 3 |
-| `BenchPgRowGetTypedZeroAlloc` (`I64`+`Bool`+`F64`) | - | **320.4 ns** | - | - | **0 B** | **0** |
-| `BenchPgWireProtocolZeroCopyDecode` | 222.3 ns | **203.1 ns** | 1.09× | **577.6 MB/s** | 16 B | 1 |
-| `BenchSendRecvLoopback64KB` | 42.4 us | **35.5 us** | 1.19× | **1.72 GB/s** | 0 B | 0 |
+| Benchmark | Median | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchDecodeDataRowStream` (64 rows × 5 cols) | 99.0 us | 48.1 MB/s | 27.8 KB | 762 |
+| `BenchDecodeDataRowStreamSpansInto` (zero-alloc) | **6.0 us** | **799.2 MB/s** | **0 B** | **0** |
+| `BenchEncodeExtendedQuery` | 1.2 us | 191.3 MB/s | 301 B | 2 |
+| `BenchEncodeExtendedQueryInto` (zero-alloc) | **809.3 ns** | **281.6 MB/s** | **0 B** | **0** |
+| `BenchEncodeQueryLarge64KB` | 1.3 us | **13.50 GB/s** | 18.5 KB | 2 |
+| `BenchDecodeDataRow64KB` | 2.9 us | **21.16 GB/s** | 64.1 KB | 4 |
+| `BenchPgRowGetByName` | 791.0 ns | - | 49 B | 3 |
+| `BenchPgRowGetTypedZeroAlloc` (`I64`+`Bool`+`F64`) | **325.8 ns** | - | **0 B** | **0** |
+| `BenchPgWireProtocolZeroCopyDecode` | **150.0 ns** | **781.8 MB/s** | 15 B | 1 |
+| `BenchSendRecvLoopback64KB` | 38.8 us | **1.57 GB/s** | 0 B | 0 |
+| `BenchPbkdf2Scram4096` | 2.1 ms | - | 0 B | 0 |
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/postgres" = "0.3.3"
+"lin-community/postgres" = "0.3.6"
 ```
 
 ```bash
@@ -197,6 +196,7 @@ docker stop pg17-test
 
 - **Connect timeout**: `connectTimeoutMs` is passed to `std.net.TcpStream.ConnectWith`; `readTimeoutMs` governs both socket read and write I/O timeouts once connected (including the TLS 1.3 handshake). `TlsClientConfig` defaults to 30 s timeouts when `readTimeoutMs <= 0`.
 - **TLS / `sslmode`**: `sslmode=disable`, `allow`, and `prefer` connect over plaintext TCP. `sslmode=require`, `verify-ca`, and `verify-full` require TLS 1.3 with certificate-chain and hostname verification; unknown `sslmode` values are rejected. TLS verification cannot be disabled through `PgConfig`.
+- **Soak coverage**: Local verification on Lin `0.22.0` (`aarch64-macos`) includes default, `--opt speed`, `--race`, `--ubsan` test suites plus a 63 s 8-worker concurrent stress + fault-injection run (`46.27M` total ops, `590.6k` loopback pool queries across `11,583` connections, `3.37M` injected faults 100% recovered, `0` unexpected errors, `42.5 MiB` peak RSS). A 24-hour `x86_64-linux` soak test has not yet been run.
 
 ## License
 

@@ -21,35 +21,34 @@
   - 事务（`Begin`、`Commit`、`Rollback`、`TxStatus`）与 SQLSTATE 辅助方法（`IsUniqueViolation`、`IsForeignKeyViolation`、`IsNotNullViolation`、`IsCheckViolation`、`IsSerializationFailure`、`IsDeadlockDetected`）。
   - 有界连接池（`PgPool.New`、`Acquire`、`Release`、`Exec`、`Query`、`ExecParams`、`QueryParams`、`Close`），归还时自动回滚未提交事务。
 
-## 近期变更（`0.3.3`）
+## 近期变更（`0.3.6`）
 
-- 将逐字段 `fixed` 大端整数读取与标量模拟的 `U8x16.EqMask` NUL 扫描替换为无 pin `@NoGC` 大端编解码与 `@NoGC` 64 位 SWAR NUL 扫描（`HasEmbeddedNul`、`ReadCStringAt`）。
-- 新增零分配流式解码与缓冲复用 API：`FieldSpan`、`DecodeDataRowSpansInto`（**17.4×** 提速、`825 MB/s`、`0 B/op`）、`BuildExtendedQueryInto`（`0 B/op`）、`EncodeQueryInto`（`0 B/op`）与 `PgRow.GetFieldSlice` / `GetFieldSliceByName`。
-- `PgRow.GetI64`、`PgRow.GetF64` 与 `PgRow.GetBool` 在标准文本格式下实现零 `String` 分配直接解析（三项合计 `320.4 ns`、`0 B/op`）。
-- 为 `PgConn` 增加复用写缓冲 `writeBuf` 与原地零分配 `CompactReadBuf`，并消除 `PgPool` 加锁路径上全部 9 次 `box` 堆分配。
+- **`0.3.6`**：将 `db_pool_adapter.lin` 单连接锁从 `Channel[Bool](1)` 迁移至 `Channel[Unit](1)`（`0 breaking` 变更），更新锁文件依赖（`smart_socket 0.2.10`、`sql_builder 0.1.6`），新增常驻安全/异常/故障注入测试集（`src/security_fault_test.lin`），并在 Lin `0.22.0` CI 中补齐 `--ubsan` 验证。
+- **`0.3.3–0.3.5`**：将逐字段 `fixed` 大端整数读取与标量模拟的 `U8x16.EqMask` NUL 扫描替换为无 pin `@NoGC` 大端编解码与 `@NoGC` 64 位 SWAR NUL 扫描（`HasEmbeddedNul`、`ReadCStringAt`）；新增零分配流式解码与缓冲复用 API（`FieldSpan`、`DecodeDataRowSpansInto`、`BuildExtendedQueryInto`、`EncodeQueryInto`、`PgRow.GetFieldSlice*`）；实现 `PgRow.GetI64`/`GetF64`/`GetBool` 标准文本路径零分配；为 `PgConn` 增加复用写缓冲 `writeBuf` 与原地零分配 `CompactReadBuf`；完成超大模块拆分（非测试文件 `<= 600L`）与 `7/7` `// SAFETY:` 审计。
 
 ## 性能基准
 
-测于 Apple M6（`aarch64-macos`）、Lin `0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`（`0.3.2` 基线对比 `0.3.3`）：
+测于 Apple Silicon（`aarch64-macos`）、Lin `0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`：
 
-| 基准 | `0.3.2` 基线 | `0.3.3` 优化后 | 提速 | 吞吐 | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchDecodeDataRowStream`（64 行 × 5 列） | 101.1 us | **91.0 us** | 1.11× | 52.3 MB/s | 27.9 KB | 765 |
-| `BenchDecodeDataRowStreamSpansInto`（零分配） | 101.1 us | **5.8 us** | **17.43×** | **825.0 MB/s** | **0 B** | **0** |
-| `BenchEncodeExtendedQuery` | 1.5 us | **1.3 us** | 1.15× | 179.9 MB/s | 303 B | 2 |
-| `BenchEncodeExtendedQueryInto`（零分配） | 1.5 us | **983.1 ns** | **1.53×** | **231.9 MB/s** | **0 B** | **0** |
-| `BenchEncodeQueryLarge64KB` | 1.5 us | **1.3 us** | 1.15× | **13.10 GB/s** | 18.5 KB | 2 |
-| `BenchDecodeDataRow64KB` | 3.4 us | **3.0 us** | 1.13× | **20.36 GB/s** | 64.1 KB | 4 |
-| `BenchPgRowGetByName` | 821.9 ns | **744.0 ns** | 1.10× | - | 48 B | 3 |
-| `BenchPgRowGetTypedZeroAlloc`（`I64`+`Bool`+`F64`） | - | **320.4 ns** | - | - | **0 B** | **0** |
-| `BenchPgWireProtocolZeroCopyDecode` | 222.3 ns | **203.1 ns** | 1.09× | **577.6 MB/s** | 16 B | 1 |
-| `BenchSendRecvLoopback64KB` | 42.4 us | **35.5 us** | 1.19× | **1.72 GB/s** | 0 B | 0 |
+| 基准 | 中位数 | 吞吐 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchDecodeDataRowStream`（64 行 × 5 列） | 99.0 us | 48.1 MB/s | 27.8 KB | 762 |
+| `BenchDecodeDataRowStreamSpansInto`（零分配） | **6.0 us** | **799.2 MB/s** | **0 B** | **0** |
+| `BenchEncodeExtendedQuery` | 1.2 us | 191.3 MB/s | 301 B | 2 |
+| `BenchEncodeExtendedQueryInto`（零分配） | **809.3 ns** | **281.6 MB/s** | **0 B** | **0** |
+| `BenchEncodeQueryLarge64KB` | 1.3 us | **13.50 GB/s** | 18.5 KB | 2 |
+| `BenchDecodeDataRow64KB` | 2.9 us | **21.16 GB/s** | 64.1 KB | 4 |
+| `BenchPgRowGetByName` | 791.0 ns | - | 49 B | 3 |
+| `BenchPgRowGetTypedZeroAlloc`（`I64`+`Bool`+`F64`） | **325.8 ns** | - | **0 B** | **0** |
+| `BenchPgWireProtocolZeroCopyDecode` | **150.0 ns** | **781.8 MB/s** | 15 B | 1 |
+| `BenchSendRecvLoopback64KB` | 38.8 us | **1.57 GB/s** | 0 B | 0 |
+| `BenchPbkdf2Scram4096` | 2.1 ms | - | 0 B | 0 |
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/postgres" = "0.3.3"
+"lin-community/postgres" = "0.3.6"
 ```
 
 ```bash
@@ -187,6 +186,7 @@ docker stop pg17-test
 
 - **连接超时**：`connectTimeoutMs` 传递给 `std.net.TcpStream.ConnectWith`；建立连接后 `readTimeoutMs` 同时控制读写 IO 超时（含 TLS 1.3 握手）。当 `readTimeoutMs <= 0` 时，`TlsClientConfig` 默认使用 30 秒超时。
 - **TLS / `sslmode`**：`sslmode=disable`、`allow` 与 `prefer` 走明文 TCP；`sslmode=require`、`verify-ca` 与 `verify-full` 要求 TLS 1.3 并强制校验证书链与主机名；未知 `sslmode` 直接拒收，且 `PgConfig` 不提供关闭 TLS 校验的选项。
+- **长稳压测覆盖**：本地已在 Lin `0.22.0`（`aarch64-macos`）完成默认、`--opt speed`、`--race`、`--ubsan` 全量测试及 63 秒 8 协程并发压测与故障注入验证（`46.27M` 总操作、`590.6k` 回环连接池查询覆盖 `11,583` 次连接、`3.37M` 次故障注入 100% 恢复、`0` 意外错误、峰值 RSS `42.5 MiB`）；24 小时 `x86_64-linux` 浸泡测试尚未执行。
 
 ## 许可证
 
