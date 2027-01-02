@@ -451,7 +451,7 @@ def PgValue {
 	}
 
 	/// Returns the wire format code (`FORMAT_TEXT` or `FORMAT_BINARY`) used when binding this parameter.
-
+	@Inline
 	pub fun ParamFormatCode(self) -> I16 {
 		match self {
 			.Bytes(_) => FORMAT_BINARY
@@ -460,7 +460,7 @@ def PgValue {
 	}
 
 	/// Returns the suggested PostgreSQL type OID for `Parse` (`OID_UNKNOWN` lets PostgreSQL infer the type from SQL context).
-
+	@Inline
 	pub fun ParamOid(self) -> I32 {
 		match self {
 			.Null => OID_UNKNOWN

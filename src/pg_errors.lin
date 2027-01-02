@@ -1,6 +1,53 @@
 import core.math
 import std.strings
 
+@Cold
+fun ErrColOob(idx: I64) -> PgError {
+	PgError.Client("postgres: column index out of bounds: " + idx.ToString())
+}
+
+@Cold
+fun ErrColNull(idx: I64) -> PgError {
+	PgError.Client("postgres: column " + idx.ToString() + " is NULL")
+}
+
+@Cold
+fun ErrColNotFound(name: String) -> PgError {
+	PgError.Client("postgres: column not found: " + name)
+}
+
+@Cold
+fun ErrParseI64(idx: I64, bs: List[U8]) -> PgError {
+	PgError.Client("postgres: cannot parse column " + idx.ToString() + " as I64: " + BytesToString(bs))
+}
+
+@Cold
+fun ParsePgSpecialF64(trimmed: Slice[U8], idx: I64, bs: List[U8]) -> F64 ! PgError {
+	let lower = String.FromBytes(trimmed).ToAsciiLower()
+	if lower == "nan" {
+		return .Ok(0.0 / 0.0)
+	}
+	if lower == "infinity" || lower == "inf" {
+		return .Ok(1.0 / 0.0)
+	}
+	if lower == "-infinity" || lower == "-inf" {
+		return .Ok(-1.0 / 0.0)
+	}
+	.Err(PgError.Client("postgres: cannot parse column " + idx.ToString() + " as F64: " + BytesToString(bs)))
+}
+
+@Cold
+fun ParsePgBoolSlow(bs: List[U8], idx: I64) -> Bool ! PgError {
+	let lower = BytesToString(bs).Trim().ToAsciiLower()
+	if lower == "t" || lower == "true" || lower == "1" || lower == "yes" || lower == "on" {
+		return .Ok(true)
+	}
+	if lower == "f" || lower == "false" || lower == "0" || lower == "no" || lower == "off" {
+		return .Ok(false)
+	}
+	.Err(PgError.Client("postgres: cannot parse column " + idx.ToString() + " as Bool: " + lower))
+}
+
 @NoGC
 fun ParseI64Bytes(s: Slice[U8]) -> ?I64 {
 	let n = s.Len()
@@ -9,29 +56,41 @@ fun ParseI64Bytes(s: Slice[U8]) -> ?I64 {
 	}
 	var i: I64 = 0
 	var neg = false
-	if s[0] == b'-' {
+	let first = s[0]
+	if first == b'-' {
 		neg = true
 		i = 1
-	} else if s[0] == b'+' {
+	} else if first == b'+' {
 		i = 1
 	}
 	if i >= n {
 		return .None
 	}
 	var acc: U64 = 0u64
-	let limit: U64 = if neg {
-		9223372036854775808u64
-	} else {
-		9223372036854775807u64
+	let digitCount = n - i
+	// Up to 18 decimal digits always fit in `I64` without overflow checks or division.
+	if digitCount <= 18 {
+		for i < n {
+			let b = s[i]
+			if b < b'0' || b > b'9' {
+				return .None
+			}
+			acc = acc * 10u64 + (b - b'0') as U64
+			i += 1
+		}
+		return .Some(if neg { -(acc as I64) } else { acc as I64 })
 	}
+	let maxLast: U64 = if neg { 8u64 } else { 7u64 }
 	for i < n {
 		let b = s[i]
 		if b < b'0' || b > b'9' {
 			return .None
 		}
 		let d = (b - b'0') as U64
-		if acc > (limit - d) / 10u64 {
-			return .None
+		if acc >= 922337203685477580u64 {
+			if acc > 922337203685477580u64 || d > maxLast {
+				return .None
+			}
 		}
 		acc = acc * 10u64 + d
 		i += 1
@@ -122,20 +181,22 @@ def PgRow {
 		}
 	}
 
+	@Inline
 	fun RequireField(self, idx: I64) -> List[U8] ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
+			return .Err(ErrColOob(idx))
 		}
 		match self.rawFields[idx] {
 			.Some(bs) => .Ok(bs)
-			.None => .Err(PgError.Client("postgres: column " + idx.ToString() + " is NULL"))
+			.None => .Err(ErrColNull(idx))
 		}
 	}
 
+	@Inline
 	fun ResolveName(self, name: String) -> I64 ! PgError {
 		match self.ColumnIndex(name) {
 			.Some(idx) => .Ok(idx)
-			.None => .Err(PgError.Client("postgres: column not found: " + name))
+			.None => .Err(ErrColNotFound(name))
 		}
 	}
 
@@ -171,7 +232,7 @@ def PgRow {
 		let bs = try self.RequireField(idx)
 		match ParseI64Bytes(bs.AsSlice()) {
 			.Some(v) => .Ok(v)
-			.None => .Err(PgError.Client("postgres: cannot parse column " + idx.ToString() + " as I64: " + BytesToString(bs)))
+			.None => .Err(ErrParseI64(idx, bs))
 		}
 	}
 
@@ -182,27 +243,26 @@ def PgRow {
 		let raw = bs.AsSlice()
 		var lo: I64 = 0
 		var hi = raw.Len()
-		for lo < hi && (raw[lo] == b' ' || raw[lo] == b'\t' || raw[lo] == b'\n' || raw[lo] == b'\r') {
-			lo += 1
+		if hi > 0 && raw[0] <= b' ' {
+			for lo < hi && (raw[lo] == b' ' || raw[lo] == b'\t' || raw[lo] == b'\n' || raw[lo] == b'\r') {
+				lo += 1
+			}
 		}
-		for hi > lo && (raw[hi - 1] == b' ' || raw[hi - 1] == b'\t' || raw[hi - 1] == b'\n' || raw[hi - 1] == b'\r') {
-			hi -= 1
+		if hi > lo && raw[hi - 1] <= b' ' {
+			for hi > lo &&
+					(raw[hi - 1] == b' ' || raw[hi - 1] == b'\t' || raw[hi - 1] == b'\n' || raw[hi - 1] == b'\r') {
+				hi -= 1
+			}
 		}
-		let trimmed = raw[lo..hi]
+		let trimmed = if lo == 0 && hi == raw.Len() {
+			raw
+		} else {
+			raw[lo..hi]
+		}
 		if let .Some(v) = math.ParseF64(trimmed) {
 			return .Ok(v)
 		}
-		let lower = String.FromBytes(trimmed).ToAsciiLower()
-		if lower == "nan" {
-			return .Ok(0.0 / 0.0)
-		}
-		if lower == "infinity" || lower == "inf" {
-			return .Ok(1.0 / 0.0)
-		}
-		if lower == "-infinity" || lower == "-inf" {
-			return .Ok(-1.0 / 0.0)
-		}
-		.Err(PgError.Client("postgres: cannot parse column " + idx.ToString() + " as F64: " + BytesToString(bs)))
+		ParsePgSpecialF64(trimmed, idx, bs)
 	}
 
 	/// Reads column `idx` as a `Bool` (`t`/`f`, `true`/`false`, `1`/`0`, or 1-byte binary).
@@ -211,7 +271,7 @@ def PgRow {
 		let bs = try self.RequireField(idx)
 		if idx < self.columns.Len() && self.columns[idx].formatCode == FORMAT_BINARY {
 			if bs.Len() != 1 {
-				return .Err(PgError.Client("postgres: invalid binary BOOL length"))
+				return .Err(ErrClient("postgres: invalid binary BOOL length"))
 			}
 			return .Ok(bs[0] != 0 as U8)
 		}
@@ -225,14 +285,7 @@ def PgRow {
 				return .Ok(false)
 			}
 		}
-		let lower = BytesToString(bs).Trim().ToAsciiLower()
-		if lower == "t" || lower == "true" || lower == "1" || lower == "yes" || lower == "on" {
-			return .Ok(true)
-		}
-		if lower == "f" || lower == "false" || lower == "0" || lower == "no" || lower == "off" {
-			return .Ok(false)
-		}
-		.Err(PgError.Client("postgres: cannot parse column " + idx.ToString() + " as Bool: " + lower))
+		ParsePgBoolSlow(bs, idx)
 	}
 
 	/// Reads column `idx` as raw `List[U8]` bytes (decodes PostgreSQL `\x...` / escape `BYTEA` in text format).
@@ -257,7 +310,7 @@ def PgRow {
 
 	pub fun GetValue(self, idx: I64) -> PgValue ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
+			return .Err(ErrColOob(idx))
 		}
 		if self.IsNull(idx) {
 			return .Ok(.Null)
@@ -310,7 +363,7 @@ def PgRow {
 
 	pub fun GetOptString(self, idx: I64) -> ?String ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
+			return .Err(ErrColOob(idx))
 		}
 		if self.IsNull(idx) {
 			return .Ok(.None)
@@ -322,7 +375,7 @@ def PgRow {
 
 	pub fun GetOptI64(self, idx: I64) -> ?I64 ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
+			return .Err(ErrColOob(idx))
 		}
 		if self.IsNull(idx) {
 			return .Ok(.None)
@@ -334,7 +387,7 @@ def PgRow {
 
 	pub fun GetOptF64(self, idx: I64) -> ?F64 ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
+			return .Err(ErrColOob(idx))
 		}
 		if self.IsNull(idx) {
 			return .Ok(.None)
@@ -346,7 +399,7 @@ def PgRow {
 
 	pub fun GetOptBool(self, idx: I64) -> ?Bool ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
+			return .Err(ErrColOob(idx))
 		}
 		if self.IsNull(idx) {
 			return .Ok(.None)
@@ -358,7 +411,7 @@ def PgRow {
 
 	pub fun GetOptBytes(self, idx: I64) -> ?List[U8] ! PgError {
 		if idx < 0 || idx >= self.rawFields.Len() {
-			return .Err(PgError.Client("postgres: column index out of bounds: " + idx.ToString()))
+			return .Err(ErrColOob(idx))
 		}
 		if self.IsNull(idx) {
 			return .Ok(.None)
@@ -454,223 +507,4 @@ pub fun ParseCommandTagRowsAffected(tag: String) -> I64 {
 		.Some(n) => if n >= 0 { n } else { 0 }
 		.None => 0
 	}
-}
-
-// --- Frontend Wire Message Encoders ---
-
-/// Encodes a PostgreSQL v3.0 `StartupMessage` (no leading type tag).
-pub fun EncodeStartupMessage(params: Map[String, String]) -> List[U8] {
-	var out: List[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8]
-	PushI32BE(out, PG_PROTOCOL_V3)
-	let keys = params.Keys()
-	keys.Sort()
-	var i: I64 = 0
-	for i < keys.Len() {
-		let k = keys[i]
-		let v = params.GetOr(k, "")
-		PushCString(out, k)
-		PushCString(out, v)
-		i += 1
-	}
-	out.Push(0 as U8)
-	BackfillLengthPrefix(var out, 0)
-}
-
-/// Encodes a PostgreSQL `CancelRequest` message (16 bytes, no leading type tag).
-pub fun EncodeCancelRequest(processId: I32, secretKey: I32) -> List[U8] {
-	let out: List[U8] = List[U8].WithCapacity(16)
-	PushI32BE(out, 16 as I32)
-	PushI32BE(out, PG_CANCEL_REQUEST_CODE)
-	PushI32BE(out, processId)
-	PushI32BE(out, secretKey)
-	out
-}
-
-/// Encodes a PostgreSQL `SSLRequest` message (8 bytes, no leading type tag).
-pub fun EncodeSslRequest() -> List[U8] {
-	let out: List[U8] = List[U8].WithCapacity(8)
-	PushI32BE(out, 8 as I32)
-	PushI32BE(out, PG_SSL_REQUEST_CODE)
-	out
-}
-
-/// Encodes a `PasswordMessage` (`'p'`) for cleartext or MD5 authentication.
-pub fun EncodePasswordMessage(password: String) -> List[U8] {
-	var out = BeginFramedMessageWithCap(b'p', 6 + password.Len())
-	PushCString(out, password)
-	FinishFramedMessage(var out)
-}
-
-/// Encodes a `SASLInitialResponse` (`'p'`) message for SCRAM-SHA-256 startup.
-pub fun EncodeSaslInitialResponse(mechanism: String, initialResponse: List[U8]) -> List[U8] {
-	var out = BeginFramedMessageWithCap(b'p', 10 + mechanism.Len() + initialResponse.Len())
-	PushCString(out, mechanism)
-	if initialResponse.Len() == 0 {
-		PushI32BE(out, -1 as I32)
-	} else {
-		PushI32BE(out, initialResponse.Len() as I32)
-		PushBytes(out, initialResponse)
-	}
-	FinishFramedMessage(var out)
-}
-
-/// Encodes a `SASLResponse` (`'p'`) message (raw SASL challenge response bytes, not null-terminated).
-pub fun EncodeSaslResponse(data: List[U8]) -> List[U8] {
-	var out = BeginFramedMessageWithCap(b'p', 5 + data.Len())
-	PushBytes(out, data)
-	FinishFramedMessage(var out)
-}
-
-/// Encodes a Simple Query (`'Q'`) message directly into caller-provided `out` (`0 allocs` once sized).
-pub fun EncodeQueryInto(out: List[U8], sql: String) {
-	out.Clear()
-	let total = 6 + sql.Len()
-	out.Reserve(total)
-	out.Push(b'Q')
-	PushI32BE(out, (5 + sql.Len()) as I32)
-	PushCString(out, sql)
-}
-
-/// Encodes a Simple Query (`'Q'`) message.
-pub fun EncodeQuery(sql: String) -> List[U8] {
-	let out: List[U8] = List[U8].WithCapacity(6 + sql.Len())
-	EncodeQueryInto(out, sql)
-	out
-}
-
-/// Encodes an Extended Query `Parse` (`'P'`) message.
-pub fun EncodeParse(stmtName: String, sql: String, paramOids: List[I32]) -> List[U8] {
-	var out = BeginFramedMessageWithCap(b'P', 9 + stmtName.Len() + sql.Len() + paramOids.Len() * 4)
-	PushCString(out, stmtName)
-	PushCString(out, sql)
-	PushI16BE(out, paramOids.Len() as I16)
-	var i: I64 = 0
-	for i < paramOids.Len() {
-		PushI32BE(out, paramOids[i])
-		i += 1
-	}
-	FinishFramedMessage(var out)
-}
-
-/// Encodes an Extended Query `Bind` (`'B'`) message.
-pub fun EncodeBind(
-	portalName: String,
-	stmtName: String,
-	paramFormats: List[I16],
-	params: List[?List[U8]],
-	resultFormats: List[I16],
-) -> List[U8] {
-	var totalBytes = 13 + portalName.Len() + stmtName.Len() + paramFormats.Len() * 2 + resultFormats.Len() * 2 +
-		params.Len() * 4
-	var k: I64 = 0
-	for k < params.Len() {
-		if let .Some(bs) = params[k] {
-			totalBytes += bs.Len()
-		}
-		k += 1
-	}
-	var out = BeginFramedMessageWithCap(b'B', totalBytes)
-	PushCString(out, portalName)
-	PushCString(out, stmtName)
-
-	PushI16BE(out, paramFormats.Len() as I16)
-	var fi: I64 = 0
-	for fi < paramFormats.Len() {
-		PushI16BE(out, paramFormats[fi])
-		fi += 1
-	}
-
-	PushI16BE(out, params.Len() as I16)
-	var pi: I64 = 0
-	for pi < params.Len() {
-		match params[pi] {
-			.None => PushI32BE(out, -1 as I32)
-			.Some(bs) => {
-				PushI32BE(out, bs.Len() as I32)
-				PushBytes(out, bs)
-			}
-		}
-		pi += 1
-	}
-
-	PushI16BE(out, resultFormats.Len() as I16)
-	var ri: I64 = 0
-	for ri < resultFormats.Len() {
-		PushI16BE(out, resultFormats[ri])
-		ri += 1
-	}
-
-	FinishFramedMessage(var out)
-}
-
-/// Encodes a `Describe` (`'D'`) message (`kind` must be `b'S'` for statement or `b'P'` for portal).
-pub fun EncodeDescribe(kind: U8, name: String) -> List[U8] {
-	var out = BeginFramedMessageWithCap(b'D', 7 + name.Len())
-	out.Push(kind)
-	PushCString(out, name)
-	FinishFramedMessage(var out)
-}
-
-/// Encodes a `Describe` (`'D'`) message targeting a prepared statement (`'S'`).
-pub fun EncodeDescribeStatement(name: String) -> List[U8] {
-	EncodeDescribe(b'S', name)
-}
-
-/// Encodes a `Describe` (`'D'`) message targeting a bound portal (`'P'`).
-pub fun EncodeDescribePortal(name: String) -> List[U8] {
-	EncodeDescribe(b'P', name)
-}
-
-/// Encodes an `Execute` (`'E'`) message (`maxRows = 0` fetches all rows).
-pub fun EncodeExecute(portalName: String, maxRows: I32) -> List[U8] {
-	var out = BeginFramedMessageWithCap(b'E', 10 + portalName.Len())
-	PushCString(out, portalName)
-	PushI32BE(out, maxRows)
-	FinishFramedMessage(var out)
-}
-
-/// Encodes a `Sync` (`'S'`) message.
-pub fun EncodeSync() -> List[U8] {
-	[b'S', 0u8, 0u8, 0u8, 4u8]
-}
-
-/// Encodes a `Flush` (`'H'`) message.
-pub fun EncodeFlush() -> List[U8] {
-	[b'H', 0u8, 0u8, 0u8, 4u8]
-}
-
-/// Encodes a `Close` (`'C'`) message (`kind` must be `b'S'` for statement or `b'P'` for portal).
-pub fun EncodeClose(kind: U8, name: String) -> List[U8] {
-	var out = BeginFramedMessageWithCap(b'C', 7 + name.Len())
-	out.Push(kind)
-	PushCString(out, name)
-	FinishFramedMessage(var out)
-}
-
-/// Encodes a `Close` (`'C'`) message targeting a prepared statement (`'S'`).
-pub fun EncodeCloseStatement(name: String) -> List[U8] {
-	EncodeClose(b'S', name)
-}
-
-/// Encodes a `Close` (`'C'`) message targeting a portal (`'P'`).
-pub fun EncodeClosePortal(name: String) -> List[U8] {
-	EncodeClose(b'P', name)
-}
-
-/// Encodes a `Terminate` (`'X'`) message.
-pub fun EncodeTerminate() -> List[U8] {
-	[b'X', 0u8, 0u8, 0u8, 4u8]
-}
-
-// --- Backend Wire Message Types & Decoder ---
-
-/// Authentication sub-messages carried inside PostgreSQL `Authentication` (`'R'`) frames.
-pub enum AuthRequest {
-	Ok
-	CleartextPassword
-	Md5Password(List[U8])
-	Sasl(List[String])
-	SaslContinue(List[U8])
-	SaslFinal(List[U8])
-	Unsupported(I32)
 }

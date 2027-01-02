@@ -5,7 +5,6 @@
 
 import core.bits
 import core.mem
-import std.strings
 
 // --- Protocol Constants & Common Type OIDs ---
 
@@ -63,30 +62,60 @@ pub const OID_TEXT_ARRAY: I32 = 1009 as I32
 pub const OID_VARCHAR_ARRAY: I32 = 1015 as I32
 pub const OID_INT8_ARRAY: I32 = 1016 as I32
 
+// --- Cold Error Helpers ---
+
+@Cold
+fun ErrClient(msg: String) -> PgError {
+	PgError.Client(msg)
+}
+
+@Cold
+fun ErrInvalidWireOffset(offset: I64) -> PgError {
+	PgError.Client("postgres: invalid wire buffer offset: " + offset.ToString())
+}
+
+@Cold
+fun ErrInvalidWireLen(msgLen: I64) -> PgError {
+	PgError.Client("postgres: invalid wire message length (< 4): " + msgLen.ToString())
+}
+
+@Cold
+fun ErrWireLenExceeded(msgLen: I64) -> PgError {
+	PgError.Client("postgres: wire message length exceeds maximum (" + MAX_BACKEND_MESSAGE_LEN.ToString() +
+		" bytes): " + msgLen.ToString())
+}
+
+@Cold
+fun ErrEmbeddedNul(fieldName: String) -> PgError {
+	PgError.Client("postgres: " + fieldName + " must not contain embedded NUL bytes")
+}
+
 // --- Big-Endian Binary Framing Helpers ---
 
 @Inline
 fun PushI16BE(buf: List[U8], v: I16) {
 	let u = v as U16
-	buf.Push(((u >> 8) & 0xFFu16) as U8)
-	buf.Push((u & 0xFFu16) as U8)
+	let b: Array[U8, 2] = [((u >> 8) & 0xFFu16) as U8, (u & 0xFFu16) as U8]
+	buf.AppendSlice(b[0..2])
 }
 
 @Inline
 fun PushI32BE(buf: List[U8], v: I32) {
 	let u = v as U32
-	buf.Push(((u >> 24) & 0xFFu32) as U8)
-	buf.Push(((u >> 16) & 0xFFu32) as U8)
-	buf.Push(((u >> 8) & 0xFFu32) as U8)
-	buf.Push((u & 0xFFu32) as U8)
+	let b: Array[U8, 4] = [
+		((u >> 24) & 0xFFu32) as U8, ((u >> 16) & 0xFFu32) as U8, ((u >> 8) & 0xFFu32) as U8,
+		(u & 0xFFu32) as U8,
+	]
+	buf.AppendSlice(b[0..4])
 }
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
 	/// `@NoGC` 64-bit SWAR scan finding the first NUL (`0x00`) byte in `p[start..end]`.
 	@NoGC
 	@Inline
-	// SAFETY: Caller guarantees `p[start..end]` is valid and pinned.
+	// SAFETY: Caller guarantees `p[start..end]` is valid, readable, and pinned.
 	unsafe fun FindNulPtr(p: *U8, start: I64, end: I64) -> I64 {
+		// SAFETY: `p[start..end]` is valid and pinned; 8-byte SWAR loads stop at `i <= end - 8` and tail reads stop at `i < end`.
 		unsafe {
 			var i = start
 			let limit = end - 8
@@ -112,8 +141,9 @@ fun PushI32BE(buf: List[U8], v: I32) {
 @When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
 	@NoGC
 	@Inline
-	// SAFETY: Caller guarantees `p[start..end]` is valid and pinned.
+	// SAFETY: Caller guarantees `p[start..end]` is valid, readable, and pinned.
 	unsafe fun FindNulPtr(p: *U8, start: I64, end: I64) -> I64 {
+		// SAFETY: `p[start..end]` is valid and pinned; byte loads stay strictly within `[start, end)`.
 		unsafe {
 			var i = start
 			for i < end {
@@ -148,7 +178,7 @@ fun FindNulSlice(s: Slice[U8], start: I64, end: I64) -> I64 {
 		i += 1
 	}
 	fixed (s) {
-		// SAFETY: `start <= i <= end <= s.Len()` while `s` is pinned.
+		// SAFETY: `s` is pinned by `fixed` and `start <= i <= end <= s.Len()`.
 		unsafe {
 			FindNulPtr(s.AsPtr(), i, end)
 		}
@@ -165,7 +195,7 @@ pub fun HasEmbeddedNul(s: String) -> Bool {
 /// Validates that `s` does not contain embedded NUL (`0x00`) bytes, which would truncate PostgreSQL C-strings.
 pub fun ValidateCString(s: String, fieldName: String) -> Unit ! PgError {
 	if HasEmbeddedNul(s) {
-		return .Err(PgError.Client("postgres: " + fieldName + " must not contain embedded NUL bytes"))
+		return .Err(ErrEmbeddedNul(fieldName))
 	}
 	.Ok(.())
 }
@@ -177,6 +207,7 @@ fun PushCStringChecked(buf: List[U8], s: String, fieldName: String) -> Unit ! Pg
 }
 
 /// Appends all bytes of `s` to `buf` in one bulk copy.
+@Inline
 fun AppendStringBytes(buf: List[U8], s: String) {
 	if s.Len() == 0 {
 		return
@@ -185,6 +216,7 @@ fun AppendStringBytes(buf: List[U8], s: String) {
 }
 
 /// Appends all bytes of `src` to `buf` in one bulk copy.
+@Inline
 fun AppendBytes(buf: List[U8], src: List[U8]) {
 	if src.Len() == 0 {
 		return
@@ -192,11 +224,13 @@ fun AppendBytes(buf: List[U8], src: List[U8]) {
 	buf.AppendSlice(src[0..src.Len()])
 }
 
+@Inline
 fun PushCString(buf: List[U8], s: String) {
 	AppendStringBytes(buf, s)
 	buf.Push(0 as U8)
 }
 
+@Inline
 fun PushBytes(buf: List[U8], src: List[U8]) {
 	AppendBytes(buf, src)
 }
@@ -236,7 +270,7 @@ fun ReadI32BE(buf: List[U8], off: I64) -> I32 {
 fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! PgError {
 	let total = buf.Len()
 	if start < 0 || end < start || end > total {
-		return .Err(PgError.Client("postgres: unterminated C-string in wire message"))
+		return .Err(ErrClient("postgres: unterminated C-string in wire message"))
 	}
 	let s = buf.AsSlice()
 	let nulIdx = FindNulSlice(s, start, end)
@@ -248,7 +282,7 @@ fun ReadCStringAt(buf: List[U8], start: I64, end: I64) -> struct(String, I64) ! 
 		}
 		return .Ok(.(text, nulIdx + 1))
 	}
-	.Err(PgError.Client("postgres: unterminated C-string in wire message"))
+	.Err(ErrClient("postgres: unterminated C-string in wire message"))
 }
 
 /// Returns a fresh copy of `buf[start..end)` using a single bulk copy.
@@ -277,11 +311,8 @@ fun SliceByteList(buf: List[U8], start: I64, end: I64) -> List[U8] {
 fun BeginFramedMessageWithCap(tag: U8, totalCap: I64) -> List[U8] {
 	let cap = if totalCap < 5 { 5 } else { totalCap }
 	let out: List[U8] = List[U8].WithCapacity(cap)
-	out.Push(tag)
-	out.Push(0u8)
-	out.Push(0u8)
-	out.Push(0u8)
-	out.Push(0u8)
+	let hdr: Array[U8, 5] = [tag, 0u8, 0u8, 0u8, 0u8]
+	out.AppendSlice(hdr[0..5])
 	out
 }
 
@@ -321,311 +352,4 @@ fun FrameMessage(tag: U8, body: List[U8]) -> List[U8] {
 	var out = BeginFramedMessageWithCap(tag, 5 + body.Len())
 	AppendBytes(out, body)
 	FinishFramedMessage(var out)
-}
-
-// --- Connection Configuration & URL Parser ---
-
-/// PostgreSQL connection configuration parameters.
-pub struct PgConfig {
-	pub host: String
-	pub port: I64
-	pub user: String
-	pub password: String
-	pub database: String
-	pub applicationName: String
-	pub sslMode: String
-	pub connectTimeoutMs: I64
-	pub readTimeoutMs: I64
-	pub extraParams: Map[String, String]
-	/// PEM-encoded root CA bundle used to verify the server certificate when TLS is enabled.
-	/// Empty uses the system trust store.
-	pub rootCaPem: String = ""
-	/// Expected TLS server hostname (SNI + certificate verification). Empty uses `host`.
-	pub serverName: String = ""
-}
-
-def PgConfig {
-	/// Creates a default `PgConfig` (`127.0.0.1:5432`, user `"postgres"`, database `"postgres"`).
-	pub fun Default() -> PgConfig {
-		let extra: Map[String, String] = [:]
-		PgConfig{
-			host: "127.0.0.1"
-			port: DEFAULT_PG_PORT
-			user: "postgres"
-			password: ""
-			database: "postgres"
-			applicationName: "lin-postgres"
-			sslMode: "disable"
-			connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS
-			readTimeoutMs: DEFAULT_READ_TIMEOUT_MS
-			extraParams: extra
-		}
-	}
-
-	/// Creates a `PgConfig` with explicit connection credentials.
-
-	pub fun New(host: String, port: I64, user: String, password: String, database: String) -> PgConfig {
-		var cfg = PgConfig.Default()
-		if host != "" {
-			cfg.host = host
-		}
-		if port > 0 {
-			cfg.port = port
-		}
-		if user != "" {
-			cfg.user = user
-		}
-		cfg.password = password
-		cfg.database = if database == "" { cfg.user } else { database }
-		cfg
-	}
-
-	/// Returns a copy of this configuration with a custom `applicationName`.
-
-	pub fun WithApplicationName(self, appName: String) -> PgConfig {
-		var cfg = self
-		cfg.applicationName = appName
-		cfg
-	}
-
-	/// Returns a copy of this configuration with custom connect and read timeouts in milliseconds.
-
-	pub fun WithTimeouts(self, connectTimeoutMs: I64, readTimeoutMs: I64) -> PgConfig {
-		var cfg = self
-		cfg.connectTimeoutMs = connectTimeoutMs
-		cfg.readTimeoutMs = readTimeoutMs
-		cfg
-	}
-
-	/// Returns a copy of this configuration with a custom `sslmode`
-	/// (`disable`, `allow`, `prefer`, `require`, `verify-ca`, or `verify-full`).
-
-	pub fun WithSslMode(self, sslMode: String) -> PgConfig {
-		var cfg = self
-		cfg.sslMode = sslMode
-		cfg
-	}
-
-	/// Returns a copy of this configuration with a custom PEM root CA bundle for TLS verification.
-
-	pub fun WithRootCaPem(self, pem: String) -> PgConfig {
-		var cfg = self
-		cfg.rootCaPem = pem
-		cfg
-	}
-
-	/// Returns a copy of this configuration with an explicit TLS server name for SNI/hostname checks.
-
-	pub fun WithServerName(self, name: String) -> PgConfig {
-		var cfg = self
-		cfg.serverName = name
-		cfg
-	}
-
-	/// Builds the key-value parameter map sent in the PostgreSQL v3.0 `StartupMessage`.
-
-	pub fun StartupParams(self) -> Map[String, String] {
-		let params: Map[String, String] = [:]
-		let extraKeys = self.extraParams.Keys()
-		var i: I64 = 0
-		for i < extraKeys.Len() {
-			let k = extraKeys[i]
-			params.Set(k, self.extraParams.GetOr(k, ""))
-			i += 1
-		}
-		let user = if self.user == "" {
-			"postgres"
-		} else {
-			self.user
-		}
-		let db = if self.database == "" {
-			user
-		} else {
-			self.database
-		}
-		params.Set("user", user)
-		params.Set("database", db)
-		params.Set("client_encoding", "UTF8")
-		if self.applicationName != "" {
-			params.Set("application_name", self.applicationName)
-		}
-		params
-	}
-}
-
-fun HexDigitValue(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' {
-		return (b - b'0') as I64
-	}
-	if b >= b'a' && b <= b'f' {
-		return (b - b'a') as I64 + 10
-	}
-	if b >= b'A' && b <= b'F' {
-		return (b - b'A') as I64 + 10
-	}
-	-1
-}
-
-/// Decodes RFC 3986 percent-escapes (`%XX`) without converting `+` to space.
-fun PercentDecode(s: String) -> String ! PgError {
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b'%' {
-			if i + 2 >= s.Len() {
-				return .Err(PgError.Client("postgres: truncated percent-escape in connection URL"))
-			}
-			let hi = HexDigitValue(s.ByteAt(i + 1))
-			let lo = HexDigitValue(s.ByteAt(i + 2))
-			if hi < 0 || lo < 0 {
-				return .Err(PgError.Client("postgres: invalid percent-escape in connection URL"))
-			}
-			sb.AppendByte(((hi << 4) | lo) as U8)
-			i += 3
-		} else {
-			sb.AppendByte(b)
-			i += 1
-		}
-	}
-	.Ok(sb.Build())
-}
-
-fun ParseUrlPort(portStr: String, context: String) -> I64 ! PgError {
-	let p = match I64.Parse(portStr) {
-		.Some(v) => v
-		.None => return .Err(PgError.Client("postgres: invalid " + context + ": " + portStr))
-	}
-	if p <= 0 || p > MAX_TCP_PORT {
-		return .Err(PgError.Client("postgres: port out of range (1..65535)"))
-	}
-	.Ok(p)
-}
-
-fun ParseUrlUserInfo(authority: String, var cfg: PgConfig) -> String ! PgError {
-	// Use the LAST '@' in case a raw password contained an unescaped '@'.
-	var lastAt: I64 = -1
-	var ai: I64 = 0
-	for ai < authority.Len() {
-		if authority.ByteAt(ai) == b'@' {
-			lastAt = ai
-		}
-		ai += 1
-	}
-	if lastAt < 0 {
-		return .Ok(authority)
-	}
-
-	let userInfo = authority.Slice(0, lastAt)
-	let hostPort = authority.Slice(lastAt + 1, authority.Len())
-	if let .Some(colonIdx) = userInfo.IndexOf(":") {
-		let uDec = try PercentDecode(userInfo.Slice(0, colonIdx))
-		let pDec = try PercentDecode(userInfo.Slice(colonIdx + 1, userInfo.Len()))
-		if uDec != "" {
-			cfg.user = uDec
-		}
-		cfg.password = pDec
-	} else {
-		let uDec = try PercentDecode(userInfo)
-		if uDec != "" {
-			cfg.user = uDec
-		}
-	}
-	.Ok(hostPort)
-}
-
-fun ParseUrlHostPort(hostPort: String, var cfg: PgConfig) -> Unit ! PgError {
-	if hostPort.Len() == 0 {
-		return .Ok(.())
-	}
-	if hostPort.StartsWith("[") {
-		let closeBracket = match hostPort.IndexOf("]") {
-			.Some(idx) => idx
-			.None => return .Err(PgError.Client("postgres: malformed bracketed IPv6 host in URL"))
-		}
-		if closeBracket <= 1 {
-			return .Err(PgError.Client("postgres: malformed bracketed IPv6 host in URL"))
-		}
-		cfg.host = hostPort.Slice(1, closeBracket)
-		if closeBracket + 1 < hostPort.Len() {
-			if hostPort.ByteAt(closeBracket + 1) != b':' {
-				return .Err(PgError.Client("postgres: invalid suffix after IPv6 host in URL"))
-			}
-			let portStr = hostPort.Slice(closeBracket + 2, hostPort.Len())
-			cfg.port = try ParseUrlPort(portStr, "port in URL")
-		}
-		return .Ok(.())
-	}
-	if let .Some(colonIdx) = hostPort.IndexOf(":") {
-		let h = try PercentDecode(hostPort.Slice(0, colonIdx))
-		if h != "" {
-			cfg.host = h
-		}
-		let portStr = hostPort.Slice(colonIdx + 1, hostPort.Len())
-		if portStr != "" {
-			cfg.port = try ParseUrlPort(portStr, "port in URL")
-		}
-	} else {
-		let h = try PercentDecode(hostPort)
-		if h != "" {
-			cfg.host = h
-		}
-	}
-	.Ok(.())
-}
-
-fun ParseUrlQueryParams(queryPart: String, var cfg: PgConfig) -> Unit ! PgError {
-	if queryPart == "" {
-		return .Ok(.())
-	}
-	let pairs = queryPart.Split("&")
-	var pi: I64 = 0
-	for pi < pairs.Len() {
-		let pair = pairs[pi]
-		if pair != "" {
-			var rawK = pair
-			var rawV = ""
-			if let .Some(eq) = pair.IndexOf("=") {
-				rawK = pair.Slice(0, eq)
-				rawV = pair.Slice(eq + 1, pair.Len())
-			}
-			let k = try PercentDecode(rawK)
-			let v = try PercentDecode(rawV)
-			let lk = k.ToAsciiLower()
-			if lk == "application_name" {
-				cfg.applicationName = v
-			} else if lk == "sslmode" {
-				cfg.sslMode = v.ToAsciiLower()
-			} else if lk == "connect_timeout" {
-				match I64.Parse(v) {
-					.Some(secs) => {
-						if secs >= 0 {
-							cfg.connectTimeoutMs = secs * 1000
-						}
-					}
-					.None => return .Err(PgError.Client("postgres: invalid connect_timeout value: " + v))
-				}
-			} else if lk == "user" {
-				if v != "" {
-					cfg.user = v
-				}
-			} else if lk == "password" {
-				cfg.password = v
-			} else if lk == "dbname" {
-				if v != "" {
-					cfg.database = v
-				}
-			} else if lk == "host" {
-				if v != "" {
-					cfg.host = v
-				}
-			} else if lk == "port" {
-				cfg.port = try ParseUrlPort(v, "port query parameter")
-			} else if k != "" {
-				cfg.extraParams.Set(k, v)
-			}
-		}
-		pi += 1
-	}
-	.Ok(.())
 }

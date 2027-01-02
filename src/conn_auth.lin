@@ -1,0 +1,190 @@
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+import std.time
+
+struct PgAuthState {
+	scram: ScramClient
+	scramActive: Bool
+	scramVerified: Bool
+	authOk: Bool
+}
+
+fun ShiftBytesDownInPlace(buf: List[U8], pos: I64, rem: I64) {
+	fixed (buf) {
+		// SAFETY: `buf` is pinned by `fixed`; caller guarantees `pos > 0`, `rem > 0`, and `pos + rem == buf.Len() <= buf.Cap()`, so forward shift is in bounds.
+		unsafe {
+			let p = buf.AsPtr()
+			var i: I64 = 0
+			for i < rem {
+				p[i] = p[pos + i]
+				i += 1
+			}
+			buf.SetLen(rem)
+		}
+	}
+}
+
+fun DialPgTransport(config: PgConfig) -> Transport ! PgError {
+	try ValidateSslMode(config.sslMode)
+	try ValidateStartupConfig(config)
+	if config.port <= 0 || config.port > 65535 {
+		return .Err(ErrClient("postgres: port out of range (1..65535)"))
+	}
+	let addrs = match net.Resolve(config.host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(ErrClient("postgres: failed to resolve host '" + config.host + "': " + e.ToString()))
+	}
+	if addrs.Len() == 0 {
+		return .Err(ErrClient("postgres: failed to resolve host '" + config.host + "': no addresses"))
+	}
+	let addr = net.SocketAddr.New(addrs[0], config.port as U16)
+	let connectTimeout = if config.connectTimeoutMs > 0 {
+		time.Duration.FromMillis(config.connectTimeoutMs)
+	} else {
+		time.Duration.Zero()
+	}
+	var tcp = match net.TcpStream.ConnectWith(addr, net.ConnectConfig{ timeout: connectTimeout; noDelay: true; keepAlive: false }) {
+		.Ok(s) => s
+		.Err(e) => return .Err(ErrClient("postgres: failed to connect to " + config.host + ":" + config.port.ToString() + ": " + e.ToString()))
+	}
+	let timeouts = ResolveStreamTimeouts(config)
+	if timeouts.0 > 0 {
+		tcp.SetReadTimeout(time.Duration.FromMillis(timeouts.0))
+	}
+	if timeouts.1 > 0 {
+		tcp.SetWriteTimeout(time.Duration.FromMillis(timeouts.1))
+	}
+	if SslModeRequiresTls(config.sslMode) {
+		match OpenTlsTransport(tcp, config) {
+			.Ok(transport) => .Ok(transport)
+			.Err(e) => {
+				tcp.Close()
+				.Err(e)
+			}
+		}
+	} else {
+		.Ok(Transport.Plain(tcp))
+	}
+}
+
+fun HandlePgSaslInit(var conn: PgConn, mechs: List[String], var st: PgAuthState) -> Unit ! PgError {
+	if !ContainsString(mechs, "SCRAM-SHA-256") {
+		return .Err(ErrClient("postgres: server does not advertise SCRAM-SHA-256 SASL mechanism"))
+	}
+	let nonce = try GenerateScramNonce()
+	st.scram = ScramClient.New(conn.config.password, nonce)
+	st.scramActive = true
+	st.scramVerified = false
+	let firstBytes = StringToBytes(st.scram.ClientFirstMessage())
+	let wire = EncodeSaslInitialResponse("SCRAM-SHA-256", firstBytes)
+	conn.WriteWire(wire)
+}
+
+fun HandlePgAuthRequest(var conn: PgConn, auth: AuthRequest, var st: PgAuthState) -> Unit ! PgError {
+	match auth {
+		.Ok => {
+			if st.scramActive && !st.scramVerified {
+				return .Err(ErrClient("postgres: server sent AuthenticationOk without completing SCRAM-SHA-256 verification"))
+			}
+			st.authOk = true
+			.Ok(.())
+		}
+		.CleartextPassword => {
+			let pwWire = EncodePasswordMessage(conn.config.password)
+			conn.WriteWire(pwWire)
+		}
+		.Md5Password(salt) => {
+			let hashed = try ComputeMd5Password(conn.config.user, conn.config.password, salt)
+			conn.WriteWire(EncodePasswordMessage(hashed))
+		}
+		.Sasl(mechs) => HandlePgSaslInit(var conn, mechs, var st)
+		.SaslContinue(serverFirstBytes) => {
+			if !st.scramActive {
+				return .Err(ErrClient("postgres: unexpected AuthenticationSASLContinue"))
+			}
+			let clientFinal = try st.scram.ProcessServerFirst(BytesToString(serverFirstBytes))
+			let wire = EncodeSaslResponse(StringToBytes(clientFinal))
+			conn.WriteWire(wire)
+		}
+		.SaslFinal(serverFinalBytes) => {
+			if !st.scramActive {
+				return .Err(ErrClient("postgres: unexpected AuthenticationSASLFinal"))
+			}
+			try st.scram.VerifyServerFinal(BytesToString(serverFinalBytes))
+			st.scramVerified = true
+			.Ok(.())
+		}
+		.Unsupported(code) => .Err(ErrClient("postgres: unsupported authentication method code: " + (code as I64).ToString()))
+	}
+}
+
+fun RunPgStartupHandshake(var conn: PgConn) -> Unit ! PgError {
+	try ValidateStartupConfig(conn.config)
+	let startupWire = EncodeStartupMessage(conn.config.StartupParams())
+	try conn.WriteWire(startupWire)
+
+	var st = PgAuthState{
+		scram: ScramClient.New("", "")
+		scramActive: false
+		scramVerified: false
+		authOk: false
+	}
+
+	for {
+		let msg = try conn.ReadMessage()
+		match msg {
+			.Authentication(auth) => {
+				try HandlePgAuthRequest(var conn, auth, var st)
+			}
+			.ParameterStatus(k, v) => {
+				conn.serverParams.Set(k, v)
+			}
+			.BackendKeyData(pid, key) => {
+				conn.processId = pid
+				conn.secretKey = key
+			}
+			.NoticeResponse(notice) => {
+				conn.notices.Push(notice)
+			}
+			.ErrorResponse(err) => {
+				return .Err(err)
+			}
+			.ReadyForQuery(txSt) => {
+				if !st.authOk {
+					return .Err(ErrClient("postgres: server sent ReadyForQuery before AuthenticationOk"))
+				}
+				conn.txStatus = txSt
+				return .Ok(.())
+			}
+			_ => {}
+		}
+	}
+	.Err(ErrClient("postgres: startup handshake did not complete"))
+}
+
+fun SendPgCancelRequest(config: PgConfig, processId: I32, secretKey: I32) -> Unit ! PgError {
+	if processId == 0 as I32 && secretKey == 0 as I32 {
+		return .Err(ErrClient("postgres: server did not provide BackendKeyData for cancellation"))
+	}
+	if config.port <= 0 || config.port > 65535 {
+		return .Err(ErrClient("postgres: port out of range for cancel"))
+	}
+	let addrs = match net.Resolve(config.host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(ErrClient("postgres: failed to resolve host for cancel: " + e.ToString()))
+	}
+	if addrs.Len() == 0 {
+		return .Err(ErrClient("postgres: failed to resolve host for cancel: no addresses"))
+	}
+	let addr = net.SocketAddr.New(addrs[0], config.port as U16)
+	var cancelStream = match net.TcpStream.ConnectWith(addr, net.ConnectConfig{ timeout: time.Duration.Zero(); noDelay: true; keepAlive: false }) {
+		.Ok(s) => s
+		.Err(e) => return .Err(ErrClient("postgres: failed to connect for cancel: " + e.ToString()))
+	}
+	defer {
+		cancelStream.Close()
+	}
+	var cancelTransport = Transport.Plain(cancelStream)
+	SendAllWire(var cancelTransport, EncodeCancelRequest(processId, secretKey))
+}

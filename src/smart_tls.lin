@@ -1,0 +1,298 @@
+//! `smart-socket` TLS 1.3 and PostgreSQL `SSLRequest` (`80877103`) `CustomTransport` hooks.
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+import std.net
+import std.time
+import tls
+
+fun IsPgTlsTimeoutMessage(msg: String) -> Bool {
+	let lo = msg.ToAsciiLower()
+	lo.Contains("timed out") || lo.Contains("timeout") || lo.Contains("would block") || lo.Contains("again")
+}
+
+fun WriteAllTlsBox(tsBox: ^tls.TlsStream, data: Slice[U8]) -> Unit ! smart_socket.SocketError {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match (*tsBox).WriteIo(data[off..total]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return .Err(smart_socket.SocketError.New(.Tls, "postgres: short TLS write"))
+				}
+				off += w
+			}
+			.Err(e) => return .Err(smart_socket.SocketError.New(.Tls, e.message))
+		}
+	}
+	.Ok(.())
+}
+
+/// Wraps a `lin-community/tls` TLS 1.3 `TlsStream` into a `smart_socket.CustomTransport`
+/// driven by `smart_socket.RunCustomSession`'s single-owner I/O loop (`--race` clean).
+pub fun WrapPgTlsTransport(stream: tls.TlsStream) -> smart_socket.CustomTransport {
+	let tsBox = box stream
+	smart_socket.CustomTransport{
+		readInto: (dst, maxChunk) => {
+			match (*tsBox).ReadIo(dst, maxChunk) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock || IsPgTlsTimeoutMessage(e.message) {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Tls, e.message))
+					}
+				}
+			}
+		}
+		writeAll: (data) => WriteAllTlsBox(tsBox, data)
+		setReadTimeoutMs: (ms) => {
+			if ms > 0 {
+				(*tsBox).SetReadTimeout(time.Duration.FromMillis(ms))
+			} else {
+				(*tsBox).SetReadTimeout(time.Duration.Zero())
+			}
+		}
+		close: () => { (*tsBox).Close() }
+	}
+}
+
+fun ReadExactPgRawTcp(var tcp: net.TcpStream, dst: List[U8], need: I64) -> Bool {
+	for dst.Len() < need {
+		let rem = need - dst.Len()
+		match tcp.Read(dst, rem) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun WriteAllPgRawTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Bool {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match tcp.Write(data[off..total]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				off += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun WriteAllTcpBox(tcpBox: ^net.TcpStream, data: Slice[U8]) -> Unit ! smart_socket.SocketError {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match (*tcpBox).Write(data[off..total]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return .Err(smart_socket.SocketError.New(.Io, "postgres: short TCP write"))
+				}
+				off += w
+			}
+			.Err(e) => return .Err(smart_socket.SocketError.New(.Io, e.message))
+		}
+	}
+	.Ok(.())
+}
+
+fun ReadPrefixOrTcpBox(
+	tcpBox: ^net.TcpStream,
+	prefBox: ^List[U8],
+	prefOff: ^I64,
+	dst: List[U8],
+	maxChunk: I64,
+) -> I64 ! smart_socket.SocketError {
+	let rem = (*prefBox).Len() - *prefOff
+	if rem > 0 {
+		let take = if maxChunk > 0 && maxChunk < rem {
+			maxChunk
+		} else {
+			rem
+		}
+		dst.AppendSlice((*prefBox).AsSlice()[*prefOff..*prefOff + take])
+		*prefOff += take
+		if *prefOff >= (*prefBox).Len() {
+			(*prefBox).Clear()
+			*prefOff = 0
+		}
+		return .Ok(take)
+	}
+	match (*tcpBox).Read(dst, maxChunk) {
+		.Ok(n) => .Ok(n)
+		.Err(e) => {
+			if e.kind == .TimedOut || e.kind == .WouldBlock {
+				.Err(smart_socket.SocketError.New(.Timeout, e.message))
+			} else {
+				.Err(smart_socket.SocketError.New(.Io, e.message))
+			}
+		}
+	}
+}
+
+fun WrapPgPlainPrefixTransport(tcp: net.TcpStream, prefix: List[U8]) -> smart_socket.CustomTransport {
+	let tcpBox = box tcp
+	let prefBox = box prefix
+	let prefOff = box 0
+	smart_socket.CustomTransport{
+		readInto: (dst, maxChunk) => ReadPrefixOrTcpBox(tcpBox, prefBox, prefOff, dst, maxChunk)
+		writeAll: (data) => WriteAllTcpBox(tcpBox, data)
+		setReadTimeoutMs: (ms) => {
+			if ms > 0 {
+				(*tcpBox).SetReadTimeout(time.Duration.FromMillis(ms))
+			} else {
+				(*tcpBox).SetReadTimeout(time.Duration.Zero())
+			}
+		}
+		close: () => { (*tcpBox).Close() }
+	}
+}
+
+fun AcceptPgTlsUpgrade(
+	var tcp: net.TcpStream,
+	tlsCfg: tls.TlsServerConfig,
+) -> smart_socket.CustomTransport ! smart_socket.SocketError {
+	let yes: List[U8] = [b'S']
+	if !WriteAllPgRawTcp(var tcp, yes.AsSlice()) {
+		return .Err(smart_socket.SocketError.New(.Io, "postgres: failed writing SSL 'S'"))
+	}
+	match tls.TlsServer.AcceptTyped(tcp, tlsCfg) {
+		.Ok(ts) => .Ok(WrapPgTlsTransport(ts))
+		.Err(e) => .Err(smart_socket.SocketError.New(.Tls, e.ToString()))
+	}
+}
+
+fun NegotiatePgServerTransport(
+	tcp0: net.TcpStream,
+	tlsSrvOpt: ?tls.TlsServerConfig,
+	requireTls: Bool,
+) -> smart_socket.CustomTransport ! smart_socket.SocketError {
+	var tcp = tcp0
+	_ = tcp.SetNoDelay(true)
+	tcp.SetReadTimeout(time.Duration.FromMillis(10_000))
+	tcp.SetWriteTimeout(time.Duration.FromMillis(10_000))
+
+	let hdr = List[U8].WithCapacity(16)
+	var attempts: I64 = 0
+	for attempts < 4 {
+		hdr.Clear()
+		if !ReadExactPgRawTcp(var tcp, hdr, 8) {
+			return .Err(smart_socket.SocketError.New(.Closed, "postgres: EOF before startup packet"))
+		}
+		let totalLen = ReadSliceI32BE(hdr.AsSlice(), 0) as I64
+		let code = ReadSliceI32BE(hdr.AsSlice(), 4)
+		if totalLen == 8 && code == PG_SSL_REQUEST_CODE {
+			attempts += 1
+			if let .Some(tlsCfg) = tlsSrvOpt {
+				return AcceptPgTlsUpgrade(var tcp, tlsCfg)
+			}
+			let no: List[U8] = [b'N']
+			if !WriteAllPgRawTcp(var tcp, no.AsSlice()) {
+				return .Err(smart_socket.SocketError.New(.Io, "postgres: failed writing SSL 'N'"))
+			}
+			continue
+		}
+		if totalLen == 16 && code == PG_CANCEL_REQUEST_CODE {
+			_ = ReadExactPgRawTcp(var tcp, hdr, 16)
+			return .Err(smart_socket.SocketError.New(.Closed, "postgres: cancel request"))
+		}
+		if requireTls {
+			return .Err(smart_socket.SocketError.New(.Tls, "postgres: TLS 1.3 connection required"))
+		}
+		return .Ok(WrapPgPlainPrefixTransport(tcp, hdr))
+	}
+	.Err(ErrSocketProtocol("postgres: too many SSLRequest attempts"))
+}
+
+/// Builds a `smart_socket.QuickServer.WithTransportAdapter` hook handling PostgreSQL v3.0
+/// `SSLRequest` (`80877103`) negotiation:
+/// - When `tlsSrvOpt` is `.Some(cfg)` and client sends `SSLRequest`, replies `'S'` and upgrades
+///   in-place via `tls.TlsServer.AcceptTyped`.
+/// - When `tlsSrvOpt` is `.None` and client sends `SSLRequest`, replies `'N'` and awaits Startup.
+/// - When `requireTls` is true and client sends plaintext Startup directly, fails closed.
+pub fun BuildPgSslRequestServerAdapter(
+	tlsSrvOpt: ?tls.TlsServerConfig,
+	requireTls: Bool,
+) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError {
+	(tcp0: net.TcpStream) => NegotiatePgServerTransport(tcp0, tlsSrvOpt, requireTls)
+}
+
+fun ResolvePgSocketAddr(host: String, port: I64) -> net.SocketAddr ! PgError {
+	if let .Some(a) = net.SocketAddr.FromHostPort(host, port as U16) {
+		return .Ok(a)
+	}
+	let ips = match net.Resolve(host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(ErrClient("postgres: DNS resolve failed: " + e.ToString()))
+	}
+	if ips.Len() == 0 {
+		return .Err(ErrClient("postgres: DNS resolve returned no addresses"))
+	}
+	.Ok(net.SocketAddr.New(ips[0], port as U16))
+}
+
+/// Dials a PostgreSQL server, sends an 8-byte `SSLRequest` (`80877103`), verifies the server
+/// replies `'S'` (never downgrading on `'N'`), upgrades to TLS 1.3 via `lin-community/tls`,
+/// and returns a `smart_socket.CustomTransport` ready for `smart_socket.RunCustomSession`.
+pub fun DialPgSslRequestCustomTransport(
+	host: String,
+	port: I64,
+	tlsCfg: tls.TlsClientConfig,
+	serverName: String,
+	timeoutMs: I64,
+) -> smart_socket.CustomTransport ! PgError {
+	if host.Len() == 0 {
+		return .Err(ErrClient("postgres: host must not be empty"))
+	}
+	if port <= 0 || port > MAX_TCP_PORT {
+		return .Err(ErrClient("postgres: invalid port"))
+	}
+	let addr = try ResolvePgSocketAddr(host, port)
+	var tcp = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => return .Err(ErrClient("postgres: TCP connect failed: " + e.ToString()))
+	}
+	_ = tcp.SetNoDelay(true)
+	if timeoutMs > 0 {
+		let d = time.Duration.FromMillis(timeoutMs)
+		tcp.SetReadTimeout(d)
+		tcp.SetWriteTimeout(d)
+	}
+	let sslReq = EncodeSslRequest()
+	if !WriteAllPgRawTcp(var tcp, sslReq.AsSlice()) {
+		tcp.Close()
+		return .Err(ErrClient("postgres: failed sending SSLRequest"))
+	}
+	let resp = List[U8].WithCapacity(1)
+	if !ReadExactPgRawTcp(var tcp, resp, 1) {
+		tcp.Close()
+		return .Err(ErrClient("postgres: EOF waiting for SSLRequest response"))
+	}
+	if resp[0] != b'S' {
+		tcp.Close()
+		return .Err(ErrClient("postgres: server refused SSL upgrade (downgrade rejected)"))
+	}
+	let sni = if serverName.Len() > 0 {
+		serverName
+	} else {
+		host
+	}
+	match tls.TlsClient.HandshakeTyped(tcp, sni, tlsCfg) {
+		.Ok(ts) => .Ok(WrapPgTlsTransport(ts))
+		.Err(e) => {
+			tcp.Close()
+			.Err(ErrClient("postgres: TLS 1.3 handshake failed: " + e.ToString()))
+		}
+	}
+}

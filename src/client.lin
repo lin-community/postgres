@@ -39,12 +39,13 @@ fun SendAllWire(var stream: Transport, bytes: List[U8]) -> Unit ! PgError {
 }
 
 /// Formats signed `I64` directly as length-prefixed PostgreSQL text parameter bytes with 0 allocs.
+@Inline
 fun AppendIntParam(wire: List[U8], v: I64) {
-	var digits: Array[U8, 21] = [
+	var buf: Array[U8, 25] = [
 		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-		0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 	]
-	var k: I64 = 0
+	var pos: I64 = 25
 	var neg = false
 	var u: U64 = 0u64
 	if v < 0 {
@@ -54,32 +55,38 @@ fun AppendIntParam(wire: List[U8], v: I64) {
 		u = v as U64
 	}
 	if u == 0u64 {
-		digits[0] = b'0'
-		k = 1
+		pos -= 1
+		buf[pos] = b'0'
 	} else {
 		for u > 0u64 {
-			digits[k] = (b'0' as U64 + u % 10u64) as U8
+			pos -= 1
+			buf[pos] = (b'0' as U64 + u % 10u64) as U8
 			u /= 10u64
-			k += 1
 		}
 	}
-	let totalLen = if neg { k + 1 } else { k }
-	PushI32BE(wire, totalLen as I32)
 	if neg {
-		wire.Push(b'-')
+		pos -= 1
+		buf[pos] = b'-'
 	}
-	for k > 0 {
-		k -= 1
-		wire.Push(digits[k])
-	}
+	let totalLen = (25 - pos) as U32
+	let start = pos - 4
+	buf[start] = ((totalLen >> 24) & 0xFFu32) as U8
+	buf[start + 1] = ((totalLen >> 16) & 0xFFu32) as U8
+	buf[start + 2] = ((totalLen >> 8) & 0xFFu32) as U8
+	buf[start + 3] = (totalLen & 0xFFu32) as U8
+	wire.AppendSlice(buf[start..25])
 }
 
+@Inline
 fun AppendParamValue(wire: List[U8], p: PgValue) {
 	match p {
-		.Null => PushI32BE(wire, -1 as I32)
+		.Null => {
+			let neg1: Array[U8, 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+			wire.AppendSlice(neg1[0..4])
+		}
 		.Bool(v) => {
-			PushI32BE(wire, 1 as I32)
-			wire.Push(if v { b't' } else { b'f' })
+			let b: Array[U8, 5] = [0u8, 0u8, 0u8, 1u8, if v { b't' } else { b'f' }]
+			wire.AppendSlice(b[0..5])
 		}
 		.Int(v) => AppendIntParam(wire, v)
 		.Float(v) => {
@@ -190,11 +197,14 @@ pub fun BuildExtendedQueryInto(
 ) {
 	wire.Clear()
 	let n = params.Len()
-	wire.Reserve(EstimateExtendedQueryBytesSlice(stmtName, sql, params, includeParse, includeDescribe))
+	let est = EstimateExtendedQueryBytesSlice(stmtName, sql, params, includeParse, includeDescribe)
+	if wire.Cap() < est {
+		wire.Reserve(est)
+	}
 	if includeParse {
-		wire.Push(b'P')
-		let parseLenOff = wire.Len()
-		PushI32BE(wire, 0 as I32)
+		let parseHdr: Array[U8, 5] = [b'P', 0u8, 0u8, 0u8, 0u8]
+		let parseLenOff = wire.Len() + 1
+		wire.AppendSlice(parseHdr[0..5])
 		PushCString(wire, stmtName)
 		PushCString(wire, sql)
 		PushI16BE(wire, n as I16)
@@ -206,10 +216,9 @@ pub fun BuildExtendedQueryInto(
 		PatchLengthPrefixInPlace(wire, parseLenOff)
 	}
 	// Bind ('B')
-	wire.Push(b'B')
-	let bindLenOff = wire.Len()
-	PushI32BE(wire, 0 as I32)
-	wire.Push(0u8) // empty portalName
+	let bindHdr: Array[U8, 6] = [b'B', 0u8, 0u8, 0u8, 0u8, 0u8]
+	let bindLenOff = wire.Len() + 1
+	wire.AppendSlice(bindHdr[0..6])
 	PushCString(wire, stmtName)
 	PushI16BE(wire, n as I16)
 	var fi: I64 = 0
@@ -226,21 +235,19 @@ pub fun BuildExtendedQueryInto(
 	PushI16BE(wire, 0 as I16) // resultFormats: empty (all text)
 	PatchLengthPrefixInPlace(wire, bindLenOff)
 
-	// Describe portal ('D', 'P', "")
+	// Coalesced [Describe('P',"")] + Execute("",0) + Sync
 	if includeDescribe {
-		wire.Push(b'D')
-		PushI32BE(wire, 6 as I32)
-		wire.Push(b'P')
-		wire.Push(0u8)
+		let tail: Array[U8, 22] = [
+			b'D', 0u8, 0u8, 0u8, 6u8, b'P', 0u8, b'E', 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+			b'S', 0u8, 0u8, 0u8, 4u8,
+		]
+		wire.AppendSlice(tail[0..22])
+	} else {
+		let tail: Array[U8, 15] = [
+			b'E', 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0u8, b'S', 0u8, 0u8, 0u8, 4u8,
+		]
+		wire.AppendSlice(tail[0..15])
 	}
-	// Execute ('E', "", maxRows = 0)
-	wire.Push(b'E')
-	PushI32BE(wire, 9 as I32)
-	wire.Push(0u8)
-	PushI32BE(wire, 0 as I32)
-	// Sync ('S')
-	wire.Push(b'S')
-	PushI32BE(wire, 4 as I32)
 }
 
 fun BuildExtendedQuery(
@@ -250,8 +257,9 @@ fun BuildExtendedQuery(
 	includeParse: Bool,
 	includeDescribe: Bool,
 ) -> List[U8] {
-	let wire: List[U8] = []
-	BuildExtendedQueryInto(wire, stmtName, sql, params.AsSlice(), includeParse, includeDescribe)
+	let paramSlice = params.AsSlice()
+	let wire: List[U8] = List[U8].WithCapacity(EstimateExtendedQueryBytesSlice(stmtName, sql, paramSlice, includeParse, includeDescribe))
+	BuildExtendedQueryInto(wire, stmtName, sql, paramSlice, includeParse, includeDescribe)
 	wire
 }
 

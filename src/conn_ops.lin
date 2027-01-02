@@ -1,58 +1,14 @@
 @file:When(BuildTarget.HAS_NET)
 
-import std.io
-
 import std.net
-
-import std.time
-
-import tls
 
 def PgConn {
 	/// A live PostgreSQL v3.0 client connection over `Plain | Tls` transport.
 
 	/// Connects to a PostgreSQL server using `config` and completes v3.0 startup & authentication.
 	pub fun Connect(config: PgConfig) -> PgConn ! PgError {
-		try ValidateSslMode(config.sslMode)
-		try ValidateStartupConfig(config)
-		if config.port <= 0 || config.port > 65535 {
-			return .Err(PgError.Client("postgres: port out of range (1..65535)"))
-		}
-		let addrs = match net.Resolve(config.host) {
-			.Ok(list) => list
-			.Err(e) => return .Err(PgError.Client("postgres: failed to resolve host '" + config.host + "': " + e.ToString()))
-		}
-		if addrs.Len() == 0 {
-			return .Err(PgError.Client("postgres: failed to resolve host '" + config.host + "': no addresses"))
-		}
-		let addr = net.SocketAddr.New(addrs[0], config.port as U16)
-		let connectTimeout = if config.connectTimeoutMs > 0 {
-			time.Duration.FromMillis(config.connectTimeoutMs)
-		} else {
-			time.Duration.Zero()
-		}
-		var tcp = match net.TcpStream.ConnectWith(addr, net.ConnectConfig{ timeout: connectTimeout; noDelay: true; keepAlive: false }) {
-			.Ok(s) => s
-			.Err(e) => return .Err(PgError.Client("postgres: failed to connect to " + config.host + ":" + config.port.ToString() + ": " + e.ToString()))
-		}
-		let timeouts = ResolveStreamTimeouts(config)
-		if timeouts.0 > 0 {
-			tcp.SetReadTimeout(time.Duration.FromMillis(timeouts.0))
-		}
-		if timeouts.1 > 0 {
-			tcp.SetWriteTimeout(time.Duration.FromMillis(timeouts.1))
-		}
-		if SslModeRequiresTls(config.sslMode) {
-			match OpenTlsTransport(tcp, config) {
-				.Ok(transport) => PgConn.FromTransport(transport, config)
-				.Err(e) => {
-					tcp.Close()
-					.Err(e)
-				}
-			}
-		} else {
-			PgConn.FromTransport(Transport.Plain(tcp), config)
-		}
+		let transport = try DialPgTransport(config)
+		PgConn.FromTransport(transport, config)
 	}
 
 	/// Parses `url` (`postgres://...` or `postgresql://...`) and connects to the PostgreSQL server.
@@ -91,143 +47,11 @@ def PgConn {
 			poolId: 0
 		}
 
-		if let .Err(e) = ValidateStartupConfig(config) {
+		if let .Err(e) = RunPgStartupHandshake(var conn) {
 			conn.ForceClose()
 			return .Err(e)
 		}
-
-		let startupWire = EncodeStartupMessage(config.StartupParams())
-		if let .Err(e) = conn.WriteWire(startupWire) {
-			conn.ForceClose()
-			return .Err(e)
-		}
-
-		var scram = ScramClient.New("", "")
-		var scramActive = false
-		var scramVerified = false
-		var authOk = false
-
-		for {
-			let msg = match conn.ReadMessage() {
-				.Ok(m) => m
-				.Err(e) => {
-					conn.ForceClose()
-					return .Err(e)
-				}
-			}
-			match msg {
-				.Authentication(auth) => {
-					match auth {
-						.Ok => {
-							if scramActive && !scramVerified {
-								conn.ForceClose()
-								return .Err(PgError.Client("postgres: server sent AuthenticationOk without completing SCRAM-SHA-256 verification"))
-							}
-							authOk = true
-						}
-						.CleartextPassword => {
-							let pwWire = EncodePasswordMessage(config.password)
-							if let .Err(e) = conn.WriteWire(pwWire) {
-								conn.ForceClose()
-								return .Err(e)
-							}
-						}
-						.Md5Password(salt) => {
-							let hashed = match ComputeMd5Password(config.user, config.password, salt) {
-								.Ok(h) => h
-								.Err(e) => {
-									conn.ForceClose()
-									return .Err(e)
-								}
-							}
-							if let .Err(e) = conn.WriteWire(EncodePasswordMessage(hashed)) {
-								conn.ForceClose()
-								return .Err(e)
-							}
-						}
-						.Sasl(mechs) => {
-							if !ContainsString(mechs, "SCRAM-SHA-256") {
-								conn.ForceClose()
-								return .Err(PgError.Client("postgres: server does not advertise SCRAM-SHA-256 SASL mechanism"))
-							}
-							let nonce = match GenerateScramNonce() {
-								.Ok(n) => n
-								.Err(e) => {
-									conn.ForceClose()
-									return .Err(e)
-								}
-							}
-							scram = ScramClient.New(config.password, nonce)
-							scramActive = true
-							scramVerified = false
-							let firstBytes = StringToBytes(scram.ClientFirstMessage())
-							let wire = EncodeSaslInitialResponse("SCRAM-SHA-256", firstBytes)
-							if let .Err(e) = conn.WriteWire(wire) {
-								conn.ForceClose()
-								return .Err(e)
-							}
-						}
-						.SaslContinue(serverFirstBytes) => {
-							if !scramActive {
-								conn.ForceClose()
-								return .Err(PgError.Client("postgres: unexpected AuthenticationSASLContinue"))
-							}
-							let clientFinal = match scram.ProcessServerFirst(BytesToString(serverFirstBytes)) {
-								.Ok(cf) => cf
-								.Err(e) => {
-									conn.ForceClose()
-									return .Err(e)
-								}
-							}
-							let wire = EncodeSaslResponse(StringToBytes(clientFinal))
-							if let .Err(e) = conn.WriteWire(wire) {
-								conn.ForceClose()
-								return .Err(e)
-							}
-						}
-						.SaslFinal(serverFinalBytes) => {
-							if !scramActive {
-								conn.ForceClose()
-								return .Err(PgError.Client("postgres: unexpected AuthenticationSASLFinal"))
-							}
-							if let .Err(e) = scram.VerifyServerFinal(BytesToString(serverFinalBytes)) {
-								conn.ForceClose()
-								return .Err(e)
-							}
-							scramVerified = true
-						}
-						.Unsupported(code) => {
-							conn.ForceClose()
-							return .Err(PgError.Client("postgres: unsupported authentication method code: " + (code as I64).ToString()))
-						}
-					}
-				}
-				.ParameterStatus(k, v) => {
-					conn.serverParams.Set(k, v)
-				}
-				.BackendKeyData(pid, key) => {
-					conn.processId = pid
-					conn.secretKey = key
-				}
-				.NoticeResponse(notice) => {
-					conn.notices.Push(notice)
-				}
-				.ErrorResponse(err) => {
-					conn.ForceClose()
-					return .Err(err)
-				}
-				.ReadyForQuery(st) => {
-					if !authOk {
-						conn.ForceClose()
-						return .Err(PgError.Client("postgres: server sent ReadyForQuery before AuthenticationOk"))
-					}
-					conn.txStatus = st
-					return .Ok(conn)
-				}
-				_ => {}
-			}
-		}
-		.Err(PgError.Client("postgres: startup handshake did not complete"))
+		.Ok(conn)
 	}
 
 	fun ForceClose(var self) {
@@ -239,7 +63,7 @@ def PgConn {
 
 	fun WriteWire(var self, bytes: List[U8]) -> Unit ! PgError {
 		if self.closed {
-			return .Err(PgError.Client("postgres: connection is closed"))
+			return .Err(ErrClient("postgres: connection is closed"))
 		}
 		if let .Err(e) = SendAllWire(var self.stream, bytes) {
 			self.ForceClose()
@@ -250,7 +74,7 @@ def PgConn {
 
 	fun FlushWriteBuf(var self) -> Unit ! PgError {
 		if self.closed {
-			return .Err(PgError.Client("postgres: connection is closed"))
+			return .Err(ErrClient("postgres: connection is closed"))
 		}
 		let res = SendSliceWire(var self.stream, self.writeBuf.AsSlice())
 		if self.writeBuf.Len() > PG_WRITE_BUF_MAX_RETAIN {
@@ -274,27 +98,14 @@ def PgConn {
 		}
 		let total = self.readBuf.Len()
 		if self.readPos >= READ_BUF_COMPACT_THRESHOLD && self.readPos * 2 >= total {
-			let pos = self.readPos
-			fixed (self.readBuf) {
-				// SAFETY: `pos > 0` and `rem == total - pos > 0`, so `i < pos + i < total <= cap`;
-				// forward copy shifts unread bytes down to index 0 in-place with zero allocation.
-				unsafe {
-					let p = self.readBuf.AsPtr()
-					var i: I64 = 0
-					for i < rem {
-						p[i] = p[pos + i]
-						i += 1
-					}
-					self.readBuf.SetLen(rem)
-				}
-			}
+			ShiftBytesDownInPlace(self.readBuf, self.readPos, rem)
 			self.readPos = 0
 		}
 	}
 
 	fun ReadMessage(var self) -> BackendMessage ! PgError {
 		if self.closed {
-			return .Err(PgError.Client("postgres: connection is closed"))
+			return .Err(ErrClient("postgres: connection is closed"))
 		}
 		for {
 			let decoded = match DecodeBackendMessage(self.readBuf, self.readPos) {
@@ -304,28 +115,24 @@ def PgConn {
 					return .Err(e)
 				}
 			}
-			match decoded {
-				.Some(pair) => {
-					self.readPos += pair.1
-					self.CompactReadBuf()
-					return .Ok(pair.0)
-				}
-				.None => {
-					let got = match self.stream.ReadInto(self.readBuf, TCP_RECV_CHUNK_SIZE) {
-						.Ok(n) => n
-						.Err(e) => {
-							self.ForceClose()
-							return .Err(PgError.Client("postgres: tcp recv failed: " + e.ToString()))
-						}
-					}
-					if got == 0 {
-						self.ForceClose()
-						return .Err(PgError.Client("postgres: unexpected EOF from server"))
-					}
+			if let .Some(pair) = decoded {
+				self.readPos += pair.1
+				self.CompactReadBuf()
+				return .Ok(pair.0)
+			}
+			let got = match self.stream.ReadInto(self.readBuf, TCP_RECV_CHUNK_SIZE) {
+				.Ok(n) => n
+				.Err(e) => {
+					self.ForceClose()
+					return .Err(ErrClient("postgres: tcp recv failed: " + e.ToString()))
 				}
 			}
+			if got == 0 {
+				self.ForceClose()
+				return .Err(ErrClient("postgres: unexpected EOF from server"))
+			}
 		}
-		.Err(PgError.Client("postgres: connection closed"))
+		.Err(ErrClient("postgres: connection closed"))
 	}
 
 	/// Returns `true` if this connection has been closed.
@@ -430,11 +237,11 @@ def PgConn {
 	/// Writes a tagged PostgreSQL v3 frame via zero-copy vectored I/O (`writev` on plain TCP).
 	pub fun WriteTaggedFrameVectored(var self, tag: U8, body: Slice[U8]) -> Unit ! PgError {
 		if self.closed {
-			return .Err(PgError.Client("postgres: connection is closed"))
+			return .Err(ErrClient("postgres: connection is closed"))
 		}
 		let msgLen = 4 + body.Len()
 		if msgLen > 0x7FFFFFFF {
-			return .Err(PgError.Client("postgres: tagged frame length exceeds wire maximum"))
+			return .Err(ErrClient("postgres: tagged frame length exceeds wire maximum"))
 		}
 		let hdr: Array[U8, 5] = [
 			tag, ((msgLen >> 24) & 0xFF) as U8, ((msgLen >> 16) & 0xFF) as U8,
@@ -444,7 +251,7 @@ def PgConn {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
 				self.ForceClose()
-				.Err(PgError.Client("postgres: vectored tcp send failed: " + e.ToString()))
+				.Err(ErrClient("postgres: vectored tcp send failed: " + e.ToString()))
 			}
 		}
 	}
@@ -452,12 +259,12 @@ def PgConn {
 	fun RunSimpleQuery(var self, sql: String, collectRows: Bool) -> QueryResult ! PgError {
 		try ValidatePgCString(sql, "sql")
 		if self.closed {
-			return .Err(PgError.Client("postgres: connection is closed"))
+			return .Err(ErrClient("postgres: connection is closed"))
 		}
 		if sql.Len() >= 256 {
 			let msgLen = 4 + sql.Len() + 1
 			if msgLen > 0x7FFFFFFF {
-				return .Err(PgError.Client("postgres: query length exceeds wire maximum"))
+				return .Err(ErrClient("postgres: query length exceeds wire maximum"))
 			}
 			let hdr: Array[U8, 5] = [
 				b'Q', ((msgLen >> 24) & 0xFF) as U8, ((msgLen >> 16) & 0xFF) as U8,
@@ -469,7 +276,7 @@ def PgConn {
 				.Ok(_) => {}
 				.Err(e) => {
 					self.ForceClose()
-					return .Err(PgError.Client("postgres: vectored tcp send failed: " + e.ToString()))
+					return .Err(ErrClient("postgres: vectored tcp send failed: " + e.ToString()))
 				}
 			}
 		} else {
@@ -640,31 +447,6 @@ def PgConn {
 	/// Sends an out-of-band `CancelRequest` on a fresh TCP connection to cancel the currently running query.
 
 	pub fun Cancel(self) -> Unit ! PgError {
-		if self.processId == 0 as I32 && self.secretKey == 0 as I32 {
-			return .Err(PgError.Client("postgres: server did not provide BackendKeyData for cancellation"))
-		}
-		if self.config.port <= 0 || self.config.port > 65535 {
-			return .Err(PgError.Client("postgres: port out of range for cancel"))
-		}
-		let addrs = match net.Resolve(self.config.host) {
-			.Ok(list) => list
-			.Err(e) => return .Err(PgError.Client("postgres: failed to resolve host for cancel: " + e.ToString()))
-		}
-		if addrs.Len() == 0 {
-			return .Err(PgError.Client("postgres: failed to resolve host for cancel: no addresses"))
-		}
-		let addr = net.SocketAddr.New(addrs[0], self.config.port as U16)
-		var cancelStream = match net.TcpStream.ConnectWith(
-			addr,
-			net.ConnectConfig{ timeout: time.Duration.Zero(); noDelay: true; keepAlive: false },
-		) {
-			.Ok(s) => s
-			.Err(e) => return .Err(PgError.Client("postgres: failed to connect for cancel: " + e.ToString()))
-		}
-		defer {
-			cancelStream.Close()
-		}
-		var cancelTransport = Transport.Plain(cancelStream)
-		SendAllWire(var cancelTransport, EncodeCancelRequest(self.processId, self.secretKey))
+		SendPgCancelRequest(self.config, self.processId, self.secretKey)
 	}
 }
